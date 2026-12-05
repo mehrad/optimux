@@ -5,20 +5,23 @@
 //! [`crate::editor`]: a / menu and a status bar with the mode and router.
 
 use std::io::{BufRead, IsTerminal, Write};
+use std::sync::Arc;
 
 use anyhow::Result;
 use async_trait::async_trait;
 use omx_core::agent::Ctx;
-use omx_core::llm::Provider;
+use omx_core::background::AgentEnv;
 use omx_core::llm::genai_provider::GenaiProvider;
+use omx_core::llm::{Message, Provider};
 use omx_core::providers::{Cooldowns, RETRY_DELAY};
 use omx_core::security::SecretMask;
 use omx_core::tiers::{self, Session};
 use omx_core::tools::{Answer, Ask, Event, LimitChoice, ToolEnv, Ui, bash};
 use omx_core::{memory, usage};
 
+use crate::agents::Hub;
 use crate::app::App;
-use crate::editor::{self, Command, Status, Tint};
+use crate::editor::{self, Command, Live, Prompt, Status, Tint};
 
 /// The / commands, for the menu and /help.
 pub const COMMANDS: &[Command] = &[
@@ -76,6 +79,21 @@ pub const COMMANDS: &[Command] = &[
         name: "/model auto",
         args: "",
         what: "route each message again",
+    },
+    Command {
+        name: "/agents",
+        args: "",
+        what: "the background agents of this chat",
+    },
+    Command {
+        name: "/agent",
+        args: "<n>",
+        what: "everything agent n did, and its report",
+    },
+    Command {
+        name: "/stop",
+        args: "<n|all>",
+        what: "stop a background agent",
     },
     Command {
         name: "/cost",
@@ -494,10 +512,10 @@ fn chat_cost(app: &App, project: &str, session: &str, since: f64) -> (f64, bool)
 fn runtime(
     app: &App,
     config: &omx_core::config::Config,
-) -> (GenaiProvider, SecretMask, Vec<(String, String)>) {
+) -> (Arc<GenaiProvider>, SecretMask, Vec<(String, String)>) {
     let secret_keys = app.loaded.config.secret_env_keys();
     (
-        GenaiProvider::from_loaded(&app.loaded),
+        Arc::new(GenaiProvider::from_loaded(&app.loaded)),
         SecretMask::from_env(&app.loaded.secrets),
         bash::command_env(&config.settings, &secret_keys, std::env::vars()),
     )
@@ -519,6 +537,81 @@ fn cost_line(label: &str, entries: &[usage::Entry]) -> String {
         s.push_str(&format!(" ({unknown} without a known price)"));
     }
     s
+}
+
+/// The input's view of the chat: the agents and the status bar.
+struct LiveChat<'a> {
+    hub: &'a mut Hub,
+    app: &'a App,
+    config: &'a omx_core::config::Config,
+    session: &'a Session,
+    started: f64,
+    status: Option<Status>,
+}
+
+impl Live for LiveChat<'_> {
+    fn tick(&mut self) -> bool {
+        let changed = self.hub.drain();
+        if changed {
+            self.status = None; // the cost may have moved
+        }
+        changed
+    }
+    fn take_output(&mut self) -> Vec<(String, Tint)> {
+        self.hub.take_output()
+    }
+    fn panel(&self, frame: u64) -> Vec<(String, Tint)> {
+        self.hub.panel(frame)
+    }
+    fn prompt(&self) -> Option<Prompt> {
+        self.hub.prompt()
+    }
+    fn is_answer(&self, text: &str) -> bool {
+        self.hub.is_answer(text)
+    }
+    fn answer(&mut self, text: &str) {
+        self.hub.answer(text)
+    }
+    fn status(&mut self) -> Status {
+        if self.status.is_none() {
+            let (cost, unpriced) = chat_cost(
+                self.app,
+                &self.app.project.key,
+                &self.session.id,
+                self.started,
+            );
+            let mut s = status_bar(self.config, self.session, cost, unpriced);
+            let n = self.hub.running();
+            if n > 0 {
+                let word = if n == 1 { "agent" } else { "agents" };
+                s.insert(1, (format!("{n} {word} working"), Tint::Yellow, 1));
+            }
+            self.status = Some(s);
+        }
+        self.status.clone().unwrap_or_default()
+    }
+}
+
+/// Print lines the hub made, in the chat's style.
+fn print_tinted(style: &Style, lines: &[(String, Tint)]) {
+    for (l, t) in lines {
+        let s = match t {
+            Tint::Dim => style.dim(l),
+            Tint::Bold => style.bold(l),
+            Tint::Yellow => style.warn(l),
+            Tint::Red => style.red(l),
+            Tint::Green => style.green(l),
+            _ => l.clone(),
+        };
+        println!("{s}");
+    }
+}
+
+/// Stop agents and mark their tasks.
+fn stop_agents(app: &App, task_ids: &[String]) {
+    for t in task_ids {
+        let _ = tiers::mark_stopped(&app.store, t);
+    }
 }
 
 pub async fn run(app: &mut App) -> Result<()> {
@@ -599,23 +692,48 @@ pub async fn run(app: &mut App) -> Result<()> {
     let mut history: Vec<String> = Vec::new();
     // the editor, until it can't read this terminal; then the plain prompt
     let mut editor_on = tty;
+    let mut hub = Hub::new();
+    let db = app.loaded.paths.db();
     loop {
         let mut read = None;
         if editor_on {
             ui.newline();
             println!();
-            let (cost, unpriced) = chat_cost(app, &project.key, &session.id, started);
-            let status = status_bar(&config, &session, cost, unpriced);
             let mut state = editor::State::new(COMMANDS, &history);
-            match editor::read(&mut state, &status) {
+            let mut live = LiveChat {
+                hub: &mut hub,
+                app,
+                config: &config,
+                session: &session,
+                started,
+                status: None,
+            };
+            let got = tokio::task::block_in_place(|| editor::read(&mut state, &mut live));
+            match got {
                 Ok(editor::Input::Line(l)) => read = Some(l),
-                Ok(editor::Input::Exit) => break,
+                Ok(editor::Input::Exit) => {
+                    if leave(&mut ui, &mut hub, app) {
+                        break;
+                    }
+                    continue;
+                }
                 Err(e) => {
                     editor_on = false;
                     println!(
                         "{}",
                         style.dim(&format!("· The / menu and status bar are off: {e}."))
                     );
+                    let stopped = hub.stop_all();
+                    if !stopped.is_empty() {
+                        stop_agents(app, &stopped);
+                        println!(
+                            "{}",
+                            style.warn(&format!(
+                                "Stopped {} background agent(s): they can't ask you anything without it.",
+                                stopped.len()
+                            ))
+                        );
+                    }
                 }
             }
         }
@@ -641,7 +759,63 @@ pub async fn run(app: &mut App) -> Result<()> {
             .map(|(c, a)| (c, a.trim()))
             .unwrap_or((&line, ""));
         match cmd {
-            "/exit" | "/quit" => break,
+            "/exit" | "/quit" => {
+                if leave(&mut ui, &mut hub, app) {
+                    break;
+                }
+                continue;
+            }
+            "/agents" => {
+                hub.drain();
+                if hub.agents.is_empty() {
+                    println!(
+                        "{}",
+                        style.dim("· No agents yet. A task you send starts one in the background.")
+                    );
+                } else {
+                    print_tinted(&style, &hub.list());
+                }
+                continue;
+            }
+            "/agent" => {
+                hub.drain();
+                match arg
+                    .trim_start_matches('#')
+                    .parse()
+                    .ok()
+                    .and_then(|n| hub.detail(n))
+                {
+                    Some(lines) => print_tinted(&style, &lines),
+                    None => println!("{}", style.warn("Use /agent <n>; /agents lists them.")),
+                }
+                continue;
+            }
+            "/stop" => {
+                hub.drain();
+                let stopped = if arg == "all" {
+                    hub.stop_all()
+                } else {
+                    arg.trim_start_matches('#')
+                        .parse()
+                        .ok()
+                        .and_then(|n| hub.stop(n))
+                        .into_iter()
+                        .collect()
+                };
+                if stopped.is_empty() {
+                    println!(
+                        "{}",
+                        style.warn("Nothing to stop: use /stop <n> or /stop all for agents at work (/agents lists them).")
+                    );
+                } else {
+                    stop_agents(app, &stopped);
+                    println!(
+                        "{}",
+                        style.dim(&format!("· Stopped {} agent(s).", stopped.len()))
+                    );
+                }
+                continue;
+            }
             "/help" => {
                 println!("{}", help());
                 continue;
@@ -792,7 +966,7 @@ pub async fn run(app: &mut App) -> Result<()> {
         }
         let sid = session.id.clone();
         let ctx = Ctx {
-            provider: &provider as &dyn Provider,
+            provider: provider.as_ref() as &dyn Provider,
             cooldowns: &cooldowns,
             config: &config,
             tools: ToolEnv {
@@ -808,9 +982,89 @@ pub async fn run(app: &mut App) -> Result<()> {
             task_id: None,
             retry_delay: RETRY_DELAY,
         };
-        if let Err(e) = tiers::handle(&ctx, &mut app.store, &mut ui, &mut session, &line).await {
-            println!("{}", style.red(&format!("Error: {e}")));
+        if !(editor_on && config.settings.background_agents) {
+            if let Err(e) = tiers::handle(&ctx, &mut app.store, &mut ui, &mut session, &line).await
+            {
+                println!("{}", style.red(&format!("Error: {e}")));
+            }
+            continue;
         }
+        // With agents each task stands alone: no tier carried over from the
+        // last one (a pinned chat stays pinned).
+        if !session.pinned {
+            session.tier = None;
+        }
+        hub.drain();
+        let begun = match tiers::begin(&ctx, &mut app.store, &mut ui, &mut session, &line).await {
+            Ok(Some(b)) => b,
+            Ok(None) => continue,
+            Err(e) => {
+                println!("{}", style.red(&format!("Error: {e}")));
+                continue;
+            }
+        };
+        if begun.chat {
+            // conversation: answered here, knowing what the agents do
+            let mut b = begun;
+            b.work = hub.roster(None);
+            if let Err(e) = tiers::finish(&ctx, &mut app.store, &mut ui, &mut session, b).await {
+                println!("{}", style.red(&format!("Error: {e}")));
+            }
+            continue;
+        }
+        let mut b = begun;
+        let id = hub.next_id();
+        b.work = hub.agent_work(id);
+        let (role, model) = (b.role(), b.model().to_string());
+        let agent_env = AgentEnv {
+            provider: provider.clone(),
+            cooldowns: cooldowns.clone(),
+            config: config.clone(),
+            project: project.clone(),
+            omx_home: home.clone(),
+            command_env: env.clone(),
+            mask: mask.clone(),
+            db: db.clone(),
+            session_id: session.id.clone(),
+            retry_delay: RETRY_DELAY,
+        };
+        hub.start(agent_env, session.clone(), b);
+        // the conversation says what happened, so a follow-up has context
+        session.history.push(Message::user(line.clone()));
+        session.history.push(Message::assistant(format!(
+            "(Agent #{id} took this on in the background, on {model} ({role}). Its report will be in my \
+             instructions when it is done.)"
+        )));
+        println!(
+            "{}",
+            style.dim(&format!(
+                "· Agent #{id} ({role}, {}) works on it in the background. Keep chatting; it reports here.",
+                short_model(&model)
+            ))
+        );
     }
+    let stopped = hub.stop_all();
+    stop_agents(app, &stopped);
     Ok(())
+}
+
+/// Ctrl-D or /exit: leave, unless agents are at work and the user says no.
+fn leave(ui: &mut TerminalUi, hub: &mut Hub, app: &App) -> bool {
+    hub.drain();
+    let n = hub.running();
+    if n == 0 {
+        return true;
+    }
+    let what = if n == 1 {
+        "1 agent is".to_string()
+    } else {
+        format!("{n} agents are")
+    };
+    if ui.yes_no(&format!("{what} still working. Stop and leave? [y/N] ")) {
+        let stopped = hub.stop_all();
+        stop_agents(app, &stopped);
+        true
+    } else {
+        false
+    }
 }

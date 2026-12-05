@@ -12,7 +12,8 @@ omx is a terminal-first Rust rewrite of [Optimux](https://github.com/optiware-ai
 - **Simple:** a cheap model does most of the work.
 - **Complex:** a strong model takes the hard tasks. It is also the yardstick for savings: what the same tokens would have cost on it.
 - **Escalation:** when the Simple model gets stuck (it reaches its step limit or repeats the same tool call), the request moves to Complex. By default omx asks you before it switches. If a provider fails, omx falls back to the other model.
-- **Tools:** the model can run shell commands, write and edit files, and save notes to memory. Each command and file change is shown first (file changes as a diff), and you answer `y`, `n`, or with a reason the model is told.
+- **Agents:** at a terminal, each task runs as a background agent of its tier while you keep chatting. The Conductor answers conversation (greetings, "how is it going?") in the chat itself, and sends work to a Simple or a Complex agent. Each tier's agent has its own setup: Simple works directly, Complex plans first and runs the checks before it reports.
+- **Tools:** the model can run shell commands, write and edit files, and save notes to memory. Each command and file change is shown first (file changes as a diff), and you answer `y`, `n`, or `n` with a reason the model is told.
 - **Secrets stay out of model commands:** commands the model runs get an allow-listed environment, so API keys, `GH_TOKEN` and `GITHUB_TOKEN` never reach them, and saved keys are hidden in their output.
 
 ### Install
@@ -64,6 +65,9 @@ Commands inside the chat. At a terminal, typing `/` opens a menu of them that na
 
 | Command | What it does |
 |---|---|
+| `/agents` | The background agents of this chat: what each works on, its status, steps and cost |
+| `/agent <n>` | Everything agent n did (commands, output, diffs) and its report |
+| `/stop <n\|all>` | Stop a background agent, or all of them |
 | `/simple [msg]`, `/complex [msg]` | Pin this chat to the cheap or the strong model |
 | `ultrathink` in a message | Send that message to the Complex model, thinking as hard as it can |
 | `/model <id>`, `/model auto` | Send every message to one model, or go back to routing |
@@ -76,6 +80,17 @@ Commands inside the chat. At a terminal, typing `/` opens a menu of them that na
 | `/usage [project]` | Calls, tokens, cost and savings across all projects (or this one), like `omx usage` |
 | `/memory` | Show the memory the model is given |
 | `/help`, `/exit` | Show the commands, or leave (Ctrl-D also leaves) |
+
+#### Background agents
+
+When you send a task, the chat names the agent that took it (`Agent #2 (complex, claude-sonnet-5-5) works on it in the background`) and is ready for your next message at once. You can start more agents, or ask how one is going: the chat model sees every agent's task, status and report.
+
+- **Panel:** the agents at work show above the input, one line each, with the last command or file they touched and how long they have run.
+- **Questions:** an agent that needs your OK waits for you. Its command or diff shows above the input, which becomes the answer row: `y` to allow, `n` to refuse, or `n <why>` to refuse and tell it why. Esc puts the question aside, and Enter on an empty line brings it back. A question takes the input only when you aren't typing, and anything that isn't an answer is sent as a normal message, so a message typed just as a question appears never becomes an answer.
+- **Reports:** when an agent finishes, its report prints in the chat under a line with its tier, outcome, steps, cost and time.
+- **Leaving:** if agents are still at work, Ctrl-D and `/exit` ask before stopping them.
+
+With scripted input, or with `background_agents = false` under `[settings]`, every request runs in the chat, one at a time, as before.
 
 ### Configuration
 
@@ -97,6 +112,16 @@ max_steps_simple = 8
 max_steps_complex = 25
 confirm_auto_escalate = true   # ask before a stuck request moves to Complex
 command_timeout = 120
+background_agents = true       # at a terminal, tasks run as background agents
+
+# How each tier's agent works (all optional; omx has a default for each)
+[agents.simple]
+max_steps = 8
+tools = ["execute_bash", "edit_file", "write_file"]   # leave out for all tools
+
+[agents.complex]
+plan_first = true              # write a short plan before changing anything
+instructions = "Run cargo test before you report."   # replaces omx's default
 
 [models."anthropic/claude-sonnet-5-5"]
 env_key = "ANTHROPIC_API_KEY"
@@ -112,7 +137,7 @@ output_cost_per_mtok = 15.0
 
 At every level omx asks before anything that publishes, deletes, installs, uses the network, changes the system, or touches paths outside the project.
 
-A project can have its own `.omx/config.toml`, which may set only `[routing]`, the step limits and `command_timeout`.
+A project can have its own `.omx/config.toml`, which may set only `[routing]`, the step limits, `command_timeout`, and its agents' `max_steps`, `tools` and `plan_first` (not their `instructions`).
 
 ### Development
 

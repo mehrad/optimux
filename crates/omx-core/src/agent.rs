@@ -122,7 +122,11 @@ pub async fn run_turn(
     tally: &mut Tally,
 ) -> Result<Outcome, CallFailure> {
     let mut last_calls = String::new();
-    let specs = tools::specs();
+    let allowed = ctx.config.tools_for(role);
+    let specs: Vec<_> = tools::specs()
+        .into_iter()
+        .filter(|s| allowed.is_none_or(|a| a.contains(&s.name)))
+        .collect();
     for step in 1..=max_steps.max(1) {
         tally.steps += 1;
         let req = ChatRequest {
@@ -220,6 +224,18 @@ pub async fn run_turn(
         last_calls = key;
         messages.push(Message::from_completion(model, &completion));
         for call in &completion.tool_calls {
+            if !specs.iter().any(|s| s.name == call.name)
+                && tools::KNOWN_TOOLS.contains(&call.name.as_str())
+            {
+                let out = format!(
+                    "Error: the tool '{}' isn't available to you here. Work with the tools you have, or say what \
+                     you would need.",
+                    call.name
+                );
+                ui.event(Event::ToolError(out.clone()));
+                messages.push(Message::tool(call.id.clone(), out));
+                continue;
+            }
             let out = tools::dispatch(&ctx.tools, store, ui, call).await;
             messages.push(Message::tool(call.id.clone(), out));
         }

@@ -127,6 +127,17 @@ pub fn fallback_for(
     Some((other, m.to_string()))
 }
 
+/// How the model of `role` works: its tier's agent setup, then `work`.
+fn work_section(config: &crate::config::Config, role: &str, work: &str) -> String {
+    let setup = config.agent_instructions(role);
+    let mut s = String::new();
+    if !setup.is_empty() {
+        s.push_str(&format!("How you work ({role} agent): {setup}\n"));
+    }
+    s.push_str(work);
+    s
+}
+
 // ------------------------------------------------------------------ tasks
 
 /// How a request ended, as stored in `tasks.outcome`.
@@ -201,18 +212,18 @@ async fn resolve_tier(
     prompt: &str,
     tally: &mut Tally,
     row: &mut TaskRow,
-) -> crate::Result<Tier> {
+) -> crate::Result<(Tier, bool)> {
     if wants_ultrathink(prompt) {
         // asked for: no Conductor call. A pinned chat stays pinned.
         if !session.pinned {
             session.tier = Some(Tier::Complex);
         }
-        return Ok(Tier::Complex);
+        return Ok((Tier::Complex, false));
     }
     if session.pinned
         && let Some(t) = session.tier
     {
-        return Ok(t);
+        return Ok((t, false));
     }
     let routing = &ctx.config.routing;
     let d = router::route(ctx.provider, ctx.cooldowns, routing, ctx.tools.mask, prompt).await?;
@@ -231,8 +242,9 @@ async fn resolve_tier(
     } else if !off {
         row.conductor_tier = Some(d.tier.as_str().into());
     }
+    let chat = d.chat && d.note.is_empty() && !off;
     if off && let Some(t) = session.tier {
-        return Ok(t); // Conductor off: only escalation changes the tier
+        return Ok((t, false)); // Conductor off: only escalation changes the tier
     }
     let tier = match (d.tier, session.tier) {
         (Tier::Complex, prev) => {
@@ -254,11 +266,11 @@ async fn resolve_tier(
         (Tier::Simple, _) => Tier::Simple,
     };
     session.tier = Some(tier);
-    Ok(tier)
+    Ok((tier, chat))
 }
 
 /// Where a request runs: a tier of the routing, or an override.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Seat {
     Tier(Tier),
     Override,
@@ -273,15 +285,51 @@ impl Seat {
     }
 }
 
-/// Handle one message of the chat. `ctx.task_id` is ignored: a task is
-/// made here. Returns the task id (None for a bare `/simple` or `/complex`).
-pub async fn handle(
+/// A request with its task made and its tier picked, ready to run in the
+/// chat or in a background agent (see [`begin`] and [`finish`]).
+#[derive(Debug)]
+pub struct Begun {
+    task_id: String,
+    seat: Seat,
+    model: String,
+    message: String,
+    started: Instant,
+    tally: Tally,
+    row: TaskRow,
+    /// The Conductor called it conversation: answer in the chat.
+    pub chat: bool,
+    /// More for the model's instructions: which agent it is, and what the
+    /// other agents are doing ("" = nothing).
+    pub work: String,
+    /// It runs as a background agent (stored as `tasks.kind = 'agent'`).
+    pub agent: bool,
+}
+
+impl Begun {
+    pub fn task_id(&self) -> &str {
+        &self.task_id
+    }
+    /// "simple", "complex" or "override".
+    pub fn role(&self) -> &'static str {
+        self.seat.role()
+    }
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+/// Start one message of the chat: make its task and pick where it runs
+/// (asking the Conductor). None for a bare `/simple` or `/complex`.
+pub async fn begin(
     ctx: &Ctx<'_>,
     store: &mut Store,
     ui: &mut dyn Ui,
     session: &mut Session,
     message: &str,
-) -> crate::Result<Option<String>> {
+) -> crate::Result<Option<Begun>> {
     let (pin, message) = parse_tier_command(message);
     if let Some(t) = pin {
         session.tier = Some(t);
@@ -296,6 +344,78 @@ pub async fn handle(
     }
     let task_id = new_id("t");
     insert_task(store, &task_id, &session.id, ctx.project_key)?;
+    let mut b = Begun {
+        task_id,
+        seat: Seat::Override,
+        model: String::new(),
+        message: message.to_string(),
+        started: Instant::now(),
+        tally: Tally::default(),
+        row: TaskRow::default(),
+        chat: false,
+        work: String::new(),
+        agent: false,
+    };
+    let ctx = Ctx {
+        provider: ctx.provider,
+        cooldowns: ctx.cooldowns,
+        config: ctx.config,
+        tools: crate::tools::ToolEnv { ..ctx.tools },
+        project_key: ctx.project_key,
+        task_id: Some(&b.task_id),
+        retry_delay: ctx.retry_delay,
+    };
+    let picked = match &session.model_override {
+        Some(m) => Ok((Seat::Override, m.clone(), false)),
+        None => {
+            match resolve_tier(&ctx, store, ui, session, message, &mut b.tally, &mut b.row).await {
+                Ok((tier, chat)) => {
+                    let model = model_of(&ctx.config.routing, tier).to_string();
+                    if model.is_empty() {
+                        Err(crate::Error::Invalid(format!(
+                            "routing.{} isn't set: add it to ~/.omx/config.toml or run `omx init`.",
+                            tier.as_str()
+                        )))
+                    } else {
+                        Ok((Seat::Tier(tier), model, chat))
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        }
+    };
+    match picked {
+        Ok((seat, model, chat)) => {
+            b.seat = seat;
+            b.model = model;
+            b.chat = chat;
+            Ok(Some(b))
+        }
+        Err(e) => {
+            b.row.outcome = "error".into();
+            ui.event(Event::Note(format!("Error: {e}")));
+            finish_task(
+                store,
+                &b.task_id,
+                &b.row,
+                &b.tally,
+                b.started.elapsed().as_millis() as u64,
+            )?;
+            Err(e)
+        }
+    }
+}
+
+/// Run a request [`begin`] started, and record how it went. Returns its
+/// task id.
+pub async fn finish(
+    ctx: &Ctx<'_>,
+    store: &mut Store,
+    ui: &mut dyn Ui,
+    session: &mut Session,
+    mut b: Begun,
+) -> crate::Result<String> {
+    let task_id = b.task_id.clone();
     let ctx = Ctx {
         provider: ctx.provider,
         cooldowns: ctx.cooldowns,
@@ -305,22 +425,50 @@ pub async fn handle(
         task_id: Some(&task_id),
         retry_delay: ctx.retry_delay,
     };
-    let started = Instant::now();
-    let mut tally = Tally::default();
-    let mut row = TaskRow::default();
-    let result = run_request(&ctx, store, ui, session, message, &mut tally, &mut row).await;
+    let result = run_request(&ctx, store, ui, session, &mut b).await;
     if let Err(e) = &result {
-        row.outcome = "error".into();
+        b.row.outcome = "error".into();
         ui.event(Event::Note(format!("Error: {e}")));
     }
     finish_task(
         store,
         &task_id,
-        &row,
-        &tally,
-        started.elapsed().as_millis() as u64,
+        &b.row,
+        &b.tally,
+        b.started.elapsed().as_millis() as u64,
     )?;
-    result.map(|_| Some(task_id))
+    if b.agent {
+        store.conn().execute(
+            "UPDATE tasks SET kind = 'agent' WHERE id = ?1",
+            params![task_id],
+        )?;
+    }
+    result.map(|_| task_id)
+}
+
+/// A background agent was stopped before it finished.
+pub fn mark_stopped(store: &Store, task_id: &str) -> crate::Result<()> {
+    store.conn().execute(
+        "UPDATE tasks SET kind = 'agent', outcome = 'stopped' WHERE id = ?1 AND outcome IS NULL",
+        params![task_id],
+    )?;
+    Ok(())
+}
+
+/// Handle one message of the chat, start to end. `ctx.task_id` is ignored:
+/// a task is made here. Returns the task id (None for a bare `/simple` or
+/// `/complex`).
+pub async fn handle(
+    ctx: &Ctx<'_>,
+    store: &mut Store,
+    ui: &mut dyn Ui,
+    session: &mut Session,
+    message: &str,
+) -> crate::Result<Option<String>> {
+    match begin(ctx, store, ui, session, message).await? {
+        Some(b) => finish(ctx, store, ui, session, b).await.map(Some),
+        None => Ok(None),
+    }
 }
 
 async fn run_request(
@@ -328,25 +476,13 @@ async fn run_request(
     store: &mut Store,
     ui: &mut dyn Ui,
     session: &mut Session,
-    message: &str,
-    tally: &mut Tally,
-    row: &mut TaskRow,
+    b: &mut Begun,
 ) -> crate::Result<()> {
     let routing = &ctx.config.routing;
-    let (mut seat, mut model) = match &session.model_override {
-        Some(m) => (Seat::Override, m.clone()),
-        None => {
-            let tier = resolve_tier(ctx, store, ui, session, message, tally, row).await?;
-            let model = model_of(routing, tier).to_string();
-            if model.is_empty() {
-                return Err(crate::Error::Invalid(format!(
-                    "routing.{} isn't set: add it to ~/.omx/config.toml or run `omx init`.",
-                    tier.as_str()
-                )));
-            }
-            (Seat::Tier(tier), model)
-        }
-    };
+    let message = b.message.as_str();
+    let tally = &mut b.tally;
+    let row = &mut b.row;
+    let (mut seat, mut model) = (b.seat, b.model.clone());
     // Don't spend a request on a model known to be down (this switch isn't sticky)
     if let Seat::Tier(tier) = seat
         && let Some(info) = ctx.cooldowns.cooldown(&model)
@@ -428,6 +564,12 @@ async fn run_request(
             ctx.config.routing.simple,
             ctx.config.routing.complex,
             seat.role()
+        ),
+        // conversation gets no agent setup: it isn't a task
+        &work_section(
+            ctx.config,
+            if b.chat { "chat" } else { seat.role() },
+            &b.work,
         ),
     );
     let mut messages = agent::build_messages(&system, &session.history, message);
