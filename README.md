@@ -17,30 +17,42 @@ omx is a terminal-first Rust rewrite of [Optimux](https://github.com/optiware-ai
 
 ### Install
 
-You need Rust and git. The repository pins the Rust version in `rust-toolchain.toml`, so rustup installs it for you.
+One line, with no Rust needed. It downloads the prebuilt `omx` for your Mac or Linux machine (Intel or ARM) from the latest GitHub Release, checks its SHA-256, puts it in `~/.local/bin` and starts it:
 
 ```sh
-git clone https://github.com/mehrad/optimux.git
-cd optimux
-cargo install --path crates/omx --locked
+curl -fsSL https://raw.githubusercontent.com/mehrad/optimux/main/install.sh | sh
+```
+
+If omx is already installed, the script just starts it. To update, add `-s -- --update` after `sh`. Other options: `--version vX.Y.Z`, `--dir PATH` and `--no-start`.
+
+To build from source instead (needs a recent stable Rust; the repository builds with the version in `rust-toolchain.toml`):
+
+```sh
+cargo install --git https://github.com/mehrad/optimux omx --locked
 ```
 
 ### Quick start
 
 ```sh
-omx init          # pick a provider, paste its key, choose the Conductor, Simple and Complex models
 cd ~/code/my-project
 omx               # chat in this project
 ```
 
-If you used Optimux before, `omx import` copies its memory, models, routing and keys from `~/.optimux` once. It only reads from that folder.
+The first run sets omx up by itself:
+
+1. If you used Optimux, it copies its memory, models, routing and keys from `~/.optimux` once. It only reads from that folder.
+2. Otherwise, if your environment has `OPENAI_API_KEY`, `GEMINI_API_KEY` or `DEEPSEEK_API_KEY`, omx uses that provider with no questions. Conductor and Simple get the provider's cheap models, and Complex gets its strongest.
+3. A Claude key (`ANTHROPIC_API_KEY`) is never used on its own. If it is the only key, omx asks first and reminds you to check that using it from a third-party tool fits Anthropic's terms for your account.
+4. If none of these apply, omx asks one question: the provider, then its key.
+
+Run `omx init` at any time to change the provider, key or models.
 
 ### Commands
 
 | Command | What it does |
 |---|---|
 | `omx` | Chat in the project of the current folder (the git top-level folder, or the folder itself) |
-| `omx init` | Choose a provider, its key, and the three models |
+| `omx init` | Change the provider, its key, or the three models (the first `omx` run sets them up) |
 | `omx import [--from DIR] [--force]` | One-time copy from Optimux (`~/.optimux`) |
 | `omx usage [--project]` | Calls, tokens and cost for today, the last 7 days, this month and all time, plus savings |
 | `omx memory show\|edit\|undo\|history\|export\|import` | Personal, professional and project memory, with every change versioned and undoable |
