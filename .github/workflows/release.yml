@@ -33,7 +33,7 @@ jobs:
           - { os: macos-15-intel, target: x86_64-apple-darwin }
           - { os: macos-15, target: aarch64-apple-darwin }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ env.TAG }}
       - name: Check the tag matches the crate version
@@ -58,7 +58,7 @@ jobs:
           tar -C target/release -czf "dist/$name.tar.gz" omx
           (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
           ./target/release/omx --version
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: omx-${{ matrix.target }}
           path: dist/*
@@ -70,7 +70,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
