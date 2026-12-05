@@ -208,12 +208,55 @@ fn chat_runs_an_approved_command_and_records_usage() {
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 2);
     assert!(seen[1].to_string().contains("exit_code"), "{}", seen[1]);
+    // the model knows it is omx, and the router it runs in
+    let first = seen[0].to_string();
+    assert!(first.contains("About omx (you)"), "{first}");
+    assert!(
+        first.contains("Now: Conductor: off. Simple: acme/coder. Complex: acme/coder-pro. This reply: acme/coder (simple)."),
+        "{first}"
+    );
     let usage = ok(&e.omx(&["usage", "--project"], ""));
     assert!(usage.contains("Usage of alpha"), "{usage}");
     assert!(
         usage.contains("Savings: spent $0.0022, acme/coder-pro would have cost $0.02"),
         "{usage}"
     );
+}
+
+#[test]
+fn router_commands_change_and_save_the_models() {
+    let e = setup();
+    write_config(&e.home, "http://127.0.0.1:1");
+    let script = "/router\n/conductor acme/coder\n/router simple openai/gpt-5-mini\n\
+                  /router complex nope\n/router complex zork/x\n/router simple\n/router mystery\n/exit\n";
+    let out = ok(&e.omx_with(&[], script, &[("OPENAI_API_KEY", "sk-test-0123456789")]));
+    assert!(out.contains("Your router"), "{out}");
+    assert!(out.contains("use provider/model"), "{out}");
+    assert!(out.contains("omx doesn't know zork yet"), "{out}");
+    assert!(
+        out.contains("pick a model: /router simple <provider/model>"),
+        "{out}"
+    );
+    assert!(
+        out.contains("Use /router conductor|simple|complex"),
+        "{out}"
+    );
+    let config = config_of(&e);
+    assert!(config.contains("conductor = \"acme/coder\""), "{config}");
+    assert!(
+        config.contains("simple = \"openai/gpt-5-mini\""),
+        "{config}"
+    );
+    assert!(config.contains("complex = \"acme/coder-pro\""), "{config}");
+    // a model of a provider with no key isn't picked without a terminal
+    let out = ok(&e.omx(
+        &[],
+        "/router complex gemini/gemini-3.1-pro-preview\n/conductor off\n/exit\n",
+    ));
+    assert!(out.contains("GEMINI_API_KEY isn't set"), "{out}");
+    let config = config_of(&e);
+    assert!(config.contains("conductor = \"off\""), "{config}");
+    assert!(config.contains("complex = \"acme/coder-pro\""), "{config}");
 }
 
 fn config_of(e: &Env) -> String {

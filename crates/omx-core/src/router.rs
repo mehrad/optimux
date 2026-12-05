@@ -73,7 +73,8 @@ pub const ROUTER_PROMPT: &str = concat!(
     "simple: greetings and small talk; questions and explanations; a single command or file lookup ",
     "(e.g. 'list the files', 'what does executor.py do?'); a small edit to one file; saving a preference.\n",
     "complex: multi-step tasks; changes across several files; refactoring; architecture or design work; ",
-    "debugging that needs investigation; writing a feature with tests.\n\n",
+    "debugging that needs investigation; writing a feature with tests; and any request where the user asks ",
+    "for the complex or strong model, or for deeper or harder thinking.\n\n",
     r#"Reply with only JSON: {"complexity": "simple"} or {"complexity": "complex"}."#,
 );
 
@@ -138,6 +139,25 @@ pub fn refuses_temperature(model: &str) -> bool {
             || name.starts_with("o1")
             || name.starts_with("o3")
             || name.starts_with("o4"))
+}
+
+/// Models known to take a thinking level, so "ultrathink" can raise it:
+/// OpenAI's reasoning models, Claude 3.7 and 4 onwards, Gemini 2.5 and 3.
+/// Others get the complex tier only (an unknown level could be refused).
+pub fn can_think_harder(model: &str) -> bool {
+    static R: OnceLock<Regex> = OnceLock::new();
+    let name = bare_name(model);
+    match provider_of(model) {
+        "openai" => refuses_temperature(model),
+        "anthropic" => R
+            .get_or_init(|| Regex::new(r"^claude-(3-7-|(opus|sonnet|haiku)-[4-9]|[4-9])").unwrap())
+            .is_match(&name),
+        "gemini" => {
+            !name.contains("gemma")
+                && (name.starts_with("gemini-2.5") || name.starts_with("gemini-3"))
+        }
+        _ => false,
+    }
 }
 
 /// Providers whose JSON mode genai passes on.

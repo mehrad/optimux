@@ -389,6 +389,174 @@ fn ask_price(app: &mut App, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// One role's menu, with sign-in for a provider not signed in yet (its key
+/// goes into `this_run`). None: Esc. Some(None): back to the menu.
+fn pick_role(
+    app: &mut App,
+    step: usize,
+    current: &str,
+    this_run: &mut BTreeMap<String, String>,
+) -> Result<Option<Option<Pick>>> {
+    let t = theme();
+    let dim = Style::new().dim();
+    let role = &ROLES[step];
+    let list = choices(step);
+    let at = start_at(app, &list, current, this_run);
+    let picked = ui(Select::with_theme(&t)
+        .with_prompt(format!(
+            "{} model {}",
+            role.name,
+            dim.apply_to("(↑↓ and Enter · Esc goes back)")
+        ))
+        .items(labels(app, &list, this_run))
+        .default(at)
+        .report(false)
+        .interact_opt())?;
+    let Some(i) = picked else {
+        return Ok(None);
+    };
+    let pick = match &list[i] {
+        Choice::Off => Some(Pick {
+            id: "off".into(),
+            env_key: String::new(),
+        }),
+        Choice::Other => other_model(app, this_run)?,
+        Choice::Model { preset, id } => {
+            if signed_in(app, preset.env_key, this_run) {
+                Some(Pick {
+                    id: id.to_string(),
+                    env_key: preset.env_key.to_string(),
+                })
+            } else {
+                sign_in(preset.label, preset.id, preset.env_key, preset.key_url)?.map(|key| {
+                    this_run.insert(preset.env_key.to_string(), key);
+                    Pick {
+                        id: id.to_string(),
+                        env_key: preset.env_key.to_string(),
+                    }
+                })
+            }
+        }
+    };
+    if let Some(p) = &pick
+        && matches!(list[i], Choice::Other)
+        && p.id != "off"
+    {
+        ask_price(app, &p.id)?;
+    }
+    Ok(Some(pick))
+}
+
+/// The role index for "conductor", "simple" or "complex".
+pub fn role_index(name: &str) -> Option<usize> {
+    ROLES.iter().position(|r| r.name.eq_ignore_ascii_case(name))
+}
+
+/// Change one role from the chat: its menu at a terminal, or `id` when given
+/// (signing in to its provider first if needed). Saves config and keys.
+/// Ok(false) when nothing changed.
+pub fn change_role(app: &mut App, step: usize, id: Option<&str>) -> Result<bool> {
+    let _ctrl_c = CtrlC::catch();
+    let mut this_run = BTreeMap::new();
+    let current = {
+        let r = &app.loaded.config.routing;
+        [r.conductor.clone(), r.simple.clone(), r.complex.clone()]
+    };
+    let pick = match id {
+        None => {
+            if !available() {
+                bail!(
+                    "pick a model: /router {} <provider/model>",
+                    ROLES[step].name.to_lowercase()
+                );
+            }
+            loop {
+                match pick_role(app, step, &current[step], &mut this_run)? {
+                    None => return Ok(false),
+                    Some(None) => continue,
+                    Some(Some(p)) => break p,
+                }
+            }
+        }
+        Some(id) => {
+            let Some(p) = pick_by_id(app, step, id, &mut this_run)? else {
+                return Ok(false);
+            };
+            p
+        }
+    };
+    let mut picks = current.map(|id| Pick {
+        env_key: String::new(),
+        id,
+    });
+    picks[step] = pick;
+    for (k, v) in &this_run {
+        app.loaded.secrets.set(k, v)?;
+    }
+    setup::set_models(&mut app.loaded.config, &picks);
+    setup::save(app)?;
+    Ok(true)
+}
+
+/// A model typed after /router: one omx knows, a provider it has a preset
+/// for, or ollama. Others go through the menu's "Another model".
+fn pick_by_id(
+    app: &mut App,
+    step: usize,
+    id: &str,
+    this_run: &mut BTreeMap<String, String>,
+) -> Result<Option<Pick>> {
+    if id == "off" {
+        if step != 0 {
+            bail!("only the Conductor can be off");
+        }
+        return Ok(Some(Pick {
+            id: "off".into(),
+            env_key: String::new(),
+        }));
+    }
+    if !id.contains('/') {
+        bail!("use provider/model, e.g. openai/gpt-5-mini");
+    }
+    let provider = id.split('/').next().unwrap_or("");
+    let known = app.loaded.config.models.get(id).map(|m| m.env_key.clone());
+    let preset = PRESETS.iter().find(|p| p.id == provider);
+    let env_key = match (known, preset) {
+        (Some(k), _) if !k.is_empty() => k,
+        (_, Some(pr)) => pr.env_key.to_string(),
+        _ if provider == "ollama" => String::new(),
+        (Some(_), None) => String::new(),
+        (None, None) => bail!(
+            "omx doesn't know {provider} yet: run /router {} with no model and pick \"Another model\"",
+            ROLES[step].name.to_lowercase()
+        ),
+    };
+    if !env_key.is_empty() && !signed_in(app, &env_key, this_run) {
+        let Some(pr) = preset.filter(|p| p.env_key == env_key) else {
+            bail!(
+                "{env_key} isn't set: run /router {} with no model to sign in",
+                ROLES[step].name.to_lowercase()
+            );
+        };
+        if !available() {
+            bail!("{env_key} isn't set: set it, or run `omx init` at a terminal");
+        }
+        if pr.id == "anthropic" {
+            println!("  {CLAUDE_TERMS_NOTE}");
+        }
+        match sign_in(pr.label, pr.id, pr.env_key, pr.key_url)? {
+            Some(key) => {
+                this_run.insert(env_key.clone(), key);
+            }
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(Pick {
+        id: id.to_string(),
+        env_key,
+    }))
+}
+
 /// "Your router": each role's model and price, and where it was saved.
 pub fn print_router(app: &App) {
     let teal = Style::new().color256(37).bold();
@@ -413,7 +581,7 @@ pub fn print_router(app: &App) {
     println!(
         "  {}\n",
         dim.apply_to(format!(
-            "Saved to {}. Change it any time with `omx init`.",
+            "Saved to {}. Change it with /router in a chat, or `omx init`.",
             app.loaded.paths.home.display()
         ))
     );
@@ -452,7 +620,6 @@ impl Drop for CtrlC {
 /// The whole guided setup. Saves config and keys at the end.
 pub fn run(app: &mut App) -> Result<()> {
     let _ctrl_c = CtrlC::catch();
-    let t = theme();
     let teal = Style::new().color256(37).bold();
     let dim = Style::new().dim();
     println!("\n  omx sends each request to one of three models:");
@@ -488,60 +655,19 @@ pub fn run(app: &mut App) -> Result<()> {
             role.name,
             dim.apply_to(role.what)
         );
-        let list = choices(step);
         let start = picks[step]
             .as_ref()
             .map(|p| p.id.as_str())
             .unwrap_or(&current[step])
             .to_string();
-        let at = start_at(app, &list, &start, &this_run);
-        let picked = ui(Select::with_theme(&t)
-            .with_prompt(format!(
-                "{} model {}",
-                role.name,
-                dim.apply_to("(↑↓ and Enter · Esc goes back)")
-            ))
-            .items(labels(app, &list, &this_run))
-            .default(at)
-            .report(false)
-            .interact_opt())?;
-        let Some(i) = picked else {
+        let Some(choice) = pick_role(app, step, &start, &mut this_run)? else {
             if step == 0 {
                 bail!("setup cancelled; run `omx` or `omx init` to start again");
             }
             step -= 1;
             continue;
         };
-        let pick = match &list[i] {
-            Choice::Off => Some(Pick {
-                id: "off".into(),
-                env_key: String::new(),
-            }),
-            Choice::Other => other_model(app, &mut this_run)?,
-            Choice::Model { preset, id } => {
-                if signed_in(app, preset.env_key, &this_run) {
-                    Some(Pick {
-                        id: id.to_string(),
-                        env_key: preset.env_key.to_string(),
-                    })
-                } else {
-                    match sign_in(preset.label, preset.id, preset.env_key, preset.key_url)? {
-                        Some(key) => {
-                            this_run.insert(preset.env_key.to_string(), key);
-                            Some(Pick {
-                                id: id.to_string(),
-                                env_key: preset.env_key.to_string(),
-                            })
-                        }
-                        None => None,
-                    }
-                }
-            }
-        };
-        if let Some(p) = pick {
-            if matches!(list[i], Choice::Other) && p.id != "off" {
-                ask_price(app, &p.id)?;
-            }
+        if let Some(p) = choice {
             println!("  {} {:<10} {}", teal.apply_to("✓"), role.name, p.id);
             picks[step] = Some(p);
             step += 1;

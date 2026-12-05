@@ -2,7 +2,8 @@
 //! now (ratatui comes later).
 //!
 //! In-chat commands: /simple, /complex (pin the tier, optionally with a
-//! message), /model <id> | auto, /new, /cost, /memory, /help, /exit.
+//! message), /model <id> | auto, /router (change the router's models),
+//! /conductor, /new, /cost, /memory, /help, /exit.
 
 use std::io::{BufRead, IsTerminal, Write};
 
@@ -23,7 +24,15 @@ const HELP: &str = "\
 /simple [msg]   pin the cheap model for this chat      /complex [msg]  pin the strong model
 /model <id>     send every message to one model        /model auto     route again
 /new            start a new chat                       /cost           what this chat and project cost
-/memory         show the memory sent to the model      /exit           leave (Ctrl-D works too)";
+/memory         show the memory sent to the model      /exit           leave (Ctrl-D works too)
+
+Router (saved for every chat):
+/router                       show the Conductor, Simple and Complex models
+/router conductor [model]     change one role: a menu, or the model id given
+/router simple [model]        (e.g. /router simple openai/gpt-5-mini)
+/router complex [model]
+/conductor [model|off]        the same as /router conductor
+/router setup                 pick all three again";
 
 /// Styles, off when stdout isn't a terminal or NO_COLOR is set.
 struct Style {
@@ -265,6 +274,20 @@ impl Ui for TerminalUi {
     }
 }
 
+/// What a chat needs from the config and keys; rebuilt when /router
+/// changes them.
+fn runtime(
+    app: &App,
+    config: &omx_core::config::Config,
+) -> (GenaiProvider, SecretMask, Vec<(String, String)>) {
+    let secret_keys = app.loaded.config.secret_env_keys();
+    (
+        GenaiProvider::from_loaded(&app.loaded),
+        SecretMask::from_env(&app.loaded.secrets),
+        bash::command_env(&config.settings, &secret_keys, std::env::vars()),
+    )
+}
+
 fn cost_line(label: &str, entries: &[usage::Entry]) -> String {
     let cost: f64 = entries.iter().filter_map(|e| e.cost).sum();
     let unknown = entries.iter().filter(|e| e.cost.is_none()).count();
@@ -284,7 +307,7 @@ fn cost_line(label: &str, entries: &[usage::Entry]) -> String {
 
 pub async fn run(app: &mut App) -> Result<()> {
     crate::setup::ensure_setup(app)?;
-    let (config, ignored) = app.effective_config()?;
+    let (mut config, ignored) = app.effective_config()?;
     let style = Style::new();
     for i in &ignored {
         println!(
@@ -303,11 +326,8 @@ pub async fn run(app: &mut App) -> Result<()> {
     if let Some(w) = crate::github_cmd::startup_warning(app).await {
         println!("{}", style.warn(&w));
     }
-    let provider = GenaiProvider::from_loaded(&app.loaded);
+    let (mut provider, mut mask, mut env) = runtime(app, &config);
     let cooldowns = Cooldowns::new();
-    let mask = SecretMask::from_env(&app.loaded.secrets);
-    let secret_keys = app.loaded.config.secret_env_keys();
-    let env = bash::command_env(&config.settings, &secret_keys, std::env::vars());
     let home = app.loaded.paths.home.clone();
     let project = app.project.clone();
     let mut ui = TerminalUi::new();
@@ -368,6 +388,88 @@ pub async fn run(app: &mut App) -> Result<()> {
                         println!(
                             "{}",
                             style.dim(&format!("· Every message goes to {id} until /model auto."))
+                        );
+                    }
+                }
+                continue;
+            }
+            "/router" | "/conductor" => {
+                let (role, model) = if cmd == "/conductor" {
+                    ("conductor", arg)
+                } else {
+                    arg.split_once(char::is_whitespace)
+                        .map(|(r, m)| (r, m.trim()))
+                        .unwrap_or((arg, ""))
+                };
+                let changed = match role {
+                    "" | "show" => {
+                        crate::wizard::print_router(app);
+                        false
+                    }
+                    "setup" if crate::wizard::available() => {
+                        crate::wizard::run(app).map(|_| true).unwrap_or_else(|e| {
+                            println!("{}", style.warn(&format!("{e}")));
+                            false
+                        })
+                    }
+                    "setup" => {
+                        println!(
+                            "{}",
+                            style.warn("/router setup needs a terminal; run `omx init`.")
+                        );
+                        false
+                    }
+                    r => match crate::wizard::role_index(r) {
+                        Some(i) => {
+                            match crate::wizard::change_role(
+                                app,
+                                i,
+                                (!model.is_empty()).then_some(model),
+                            ) {
+                                Ok(true) => {
+                                    crate::wizard::print_router(app);
+                                    true
+                                }
+                                Ok(false) => {
+                                    println!("{}", style.dim("· Nothing changed."));
+                                    false
+                                }
+                                Err(e) => {
+                                    println!("{}", style.warn(&format!("{e}")));
+                                    false
+                                }
+                            }
+                        }
+                        None => {
+                            println!(
+                                "{}",
+                                style.warn("Use /router conductor|simple|complex [model], /router setup, or /router.")
+                            );
+                            false
+                        }
+                    },
+                };
+                if changed {
+                    let (c, ignored) = app.effective_config()?;
+                    config = c;
+                    (provider, mask, env) = runtime(app, &config);
+                    for i in &ignored {
+                        println!(
+                            "{}",
+                            style.warn(&format!("Ignored in .omx/config.toml: {i}"))
+                        );
+                    }
+                    let r = &app.loaded.config.routing;
+                    let mine = [&r.conductor, &r.simple, &r.complex];
+                    let used = [
+                        &config.routing.conductor,
+                        &config.routing.simple,
+                        &config.routing.complex,
+                    ];
+                    if mine != used {
+                        println!(
+                            "{}",
+                            style.warn("This project's .omx/config.toml picks its own models, so it still uses those.")
                         );
                     }
                 }

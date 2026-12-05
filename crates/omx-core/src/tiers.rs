@@ -67,6 +67,28 @@ pub fn parse_tier_command(message: &str) -> (Option<Tier>, &str) {
     (None, message)
 }
 
+/// "ultrathink" as a word anywhere in a message: this request goes to the
+/// complex tier without asking the Conductor, thinking as hard as the model
+/// allows.
+pub fn wants_ultrathink(message: &str) -> bool {
+    message
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| w.eq_ignore_ascii_case("ultrathink"))
+}
+
+/// `config` with `model` set to think at the highest level, when the model
+/// takes a level and isn't there already.
+fn thinking_hard(config: &crate::config::Config, model: &str) -> Option<crate::config::Config> {
+    if !router::can_think_harder(model)
+        || config.thinking_for(model) == crate::config::Thinking::High
+    {
+        return None;
+    }
+    let mut c = config.clone();
+    c.models.get_mut(model)?.thinking = crate::config::Thinking::High;
+    Some(c)
+}
+
 /// A new id (time-based, unique within the process).
 pub fn new_id(prefix: &str) -> String {
     static N: AtomicU64 = AtomicU64::new(0);
@@ -180,6 +202,13 @@ async fn resolve_tier(
     tally: &mut Tally,
     row: &mut TaskRow,
 ) -> crate::Result<Tier> {
+    if wants_ultrathink(prompt) {
+        // asked for: no Conductor call. A pinned chat stays pinned.
+        if !session.pinned {
+            session.tier = Some(Tier::Complex);
+        }
+        return Ok(Tier::Complex);
+    }
     if session.pinned
         && let Some(t) = session.tier
     {
@@ -351,7 +380,41 @@ async fn run_request(
             }
         }
     }
-    ui.event(Event::Note(format!("Routed to: {model} ({})", seat.role())));
+    let ultra = wants_ultrathink(message);
+    let hard = if ultra {
+        thinking_hard(ctx.config, &model)
+    } else {
+        None
+    };
+    let hard_ctx;
+    let ctx = match &hard {
+        Some(config) => {
+            hard_ctx = Ctx {
+                provider: ctx.provider,
+                cooldowns: ctx.cooldowns,
+                config,
+                tools: crate::tools::ToolEnv { ..ctx.tools },
+                project_key: ctx.project_key,
+                task_id: ctx.task_id,
+                retry_delay: ctx.retry_delay,
+            };
+            &hard_ctx
+        }
+        None => ctx,
+    };
+    if ultra {
+        ui.event(Event::Note(format!(
+            "ultrathink: {model} ({}), {}",
+            seat.role(),
+            if hard.is_some() || ctx.config.thinking_for(&model) == crate::config::Thinking::High {
+                "thinking at the highest level"
+            } else {
+                "with its usual thinking (omx can't raise it for this model)"
+            }
+        )));
+    } else {
+        ui.event(Event::Note(format!("Routed to: {model} ({})", seat.role())));
+    }
     row.tier = seat.role().into();
     row.model = model.clone();
 
@@ -359,6 +422,13 @@ async fn run_request(
     let system = crate::prompt::executor_prompt(
         &ctx.tools.mask.mask_str(&memory),
         &ctx.tools.project.root.to_string_lossy(),
+        &format!(
+            "Conductor: {}. Simple: {}. Complex: {}. This reply: {model} ({}).",
+            ctx.config.routing.conductor,
+            ctx.config.routing.simple,
+            ctx.config.routing.complex,
+            seat.role()
+        ),
     );
     let mut messages = agent::build_messages(&system, &session.history, message);
     session.last_turn_ok = false;
