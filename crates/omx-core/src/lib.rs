@@ -9,6 +9,8 @@ pub mod config;
 pub mod error;
 pub mod llm;
 pub mod paths;
+pub mod pricing;
 pub mod store;
+pub mod usage;
 
 pub use error::{Error, Result};
