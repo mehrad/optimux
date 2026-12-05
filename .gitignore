@@ -108,3 +108,6 @@ todos/
 
 # The terminal client's build output (tui/, Rust)
 tui/target/
+
+# Rust workspace
+/target/

@@ -1,0 +1,16 @@
+[package]
+name = "omx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Terminal-first coding agent with cheap/strong model routing."
+
+[[bin]]
+name = "omx"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+omx-core = { path = "../omx-core" }

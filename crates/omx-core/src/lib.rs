@@ -1,0 +1,13 @@
+//! omx-core: the engine behind `omx`. Routing between a cheap and a strong
+//! model, the agent loop, memory, usage and cost. No UI: the `omx` crate
+//! drives it.
+//!
+//! The Python backend in `optimux_backend/` is the reference implementation;
+//! each module says which Python file it ports.
+
+pub mod config;
+pub mod error;
+pub mod paths;
+pub mod store;
+
+pub use error::{Error, Result};

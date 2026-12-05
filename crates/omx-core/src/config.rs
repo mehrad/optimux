@@ -1,0 +1,720 @@
+//! Configuration (ports `core/config_manager.py` and `core/project_settings.py`).
+//!
+//! * `~/.omx/config.toml`: models, routing (conductor / simple / complex),
+//!   thinking level per model, step limits and other settings.
+//! * `~/.omx/secrets.env`: `KEY=value` lines, mode 600. Its values win over
+//!   variables exported in the shell, as in Optimux.
+//! * `<project>/.omx/config.toml`: a project's own routing, step limits and
+//!   command timeout. Only those keys are read from a project file (a cloned
+//!   repo must not be able to turn approvals off, add API servers, or pass
+//!   environment variables to commands); a bad value is ignored.
+//!
+//! Model ids keep LiteLLM's `provider/model` form (`anthropic/claude-sonnet-5-5`,
+//! `gemini/gemini-3.6-flash`, `ollama/llama3`), so Optimux settings import as is.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::paths::{self, Paths};
+use crate::{Error, Result};
+
+pub const DEFAULT_MAX_STEPS_SIMPLE: u32 = 8;
+pub const DEFAULT_MAX_STEPS_COMPLEX: u32 = 25;
+pub const MAX_STEPS_RANGE: (u32, u32) = (1, 100);
+pub const DEFAULT_COMMAND_TIMEOUT: u32 = 120;
+pub const COMMAND_TIMEOUT_RANGE: (u32, u32) = (10, 1800);
+/// The Conductor value that skips routing and starts every request on Simple.
+pub const CONDUCTOR_OFF: &str = "off";
+
+/// "default" sends nothing, so the provider decides (Claude doesn't think,
+/// Gemini 3 thinks but hides it). The others are sent as `reasoning_effort`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Thinking {
+    #[default]
+    Default,
+    Minimal,
+    Low,
+    Medium,
+    High,
+}
+
+impl Thinking {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Thinking::Default => "default",
+            Thinking::Minimal => "minimal",
+            Thinking::Low => "low",
+            Thinking::Medium => "medium",
+            Thinking::High => "high",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "default" => Thinking::Default,
+            "minimal" => Thinking::Minimal,
+            "low" => Thinking::Low,
+            "medium" => Thinking::Medium,
+            "high" => Thinking::High,
+            _ => return None,
+        })
+    }
+}
+
+/// How much the model may do without asking (ports `core/autonomy.py`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Autonomy {
+    /// Ask before every command and file change.
+    #[default]
+    Supervised,
+    /// File changes inside the project go ahead; commands still ask.
+    Edits,
+    /// Nothing asks.
+    Auto,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModelConfig {
+    /// Display name.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// The variable that holds this model's key (in secrets.env or the shell).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub env_key: String,
+    pub thinking: Thinking,
+    /// A server to send this model's calls to instead of the provider's own.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub api_base: String,
+    /// Prices in USD per million tokens; override the bundled price list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_cost_per_mtok: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_cost_per_mtok: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cached_input_cost_per_mtok: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Routing {
+    /// The model that classifies each request, or "off".
+    pub conductor: String,
+    pub simple: String,
+    pub complex: String,
+}
+
+impl Routing {
+    pub fn conductor_off(&self) -> bool {
+        self.conductor.is_empty() || self.conductor == CONDUCTOR_OFF
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Settings {
+    /// Model calls allowed per turn before omx stops (simple / complex tier).
+    pub max_steps_simple: u32,
+    pub max_steps_complex: u32,
+    /// Ask before a stuck Simple request moves to the costlier Complex model.
+    pub confirm_auto_escalate: bool,
+    pub autonomy: Autonomy,
+    /// Seconds a command may run before it is stopped.
+    pub command_timeout: u32,
+    /// Extra environment variables commands may see (all others are dropped).
+    pub command_env: Vec<String>,
+    /// Who commits (git author/committer); empty = git's own config.
+    pub git_name: String,
+    pub git_email: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            max_steps_simple: DEFAULT_MAX_STEPS_SIMPLE,
+            max_steps_complex: DEFAULT_MAX_STEPS_COMPLEX,
+            confirm_auto_escalate: true,
+            autonomy: Autonomy::Supervised,
+            command_timeout: DEFAULT_COMMAND_TIMEOUT,
+            command_env: Vec::new(),
+            git_name: String::new(),
+            git_email: String::new(),
+        }
+    }
+}
+
+/// `~/.omx/config.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub routing: Routing,
+    pub settings: Settings,
+    pub models: BTreeMap<String, ModelConfig>,
+}
+
+/// What a project file may override. Unknown keys are ignored.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct ProjectFile {
+    routing: ProjectRouting,
+    settings: toml::Table,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct ProjectRouting {
+    conductor: Option<String>,
+    simple: Option<String>,
+    complex: Option<String>,
+}
+
+impl Config {
+    /// Read the config file; a missing file is the default config.
+    pub fn load(path: &Path) -> Result<Self> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Self::parse(&text).map_err(|message| Error::Config {
+                path: path.display().to_string(),
+                message,
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn parse(text: &str) -> std::result::Result<Self, String> {
+        let config: Config = toml::from_str(text).map_err(|e| e.to_string())?;
+        config.validate().map_err(|e| e.to_string())?;
+        Ok(config)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        self.validate()?;
+        let text = toml::to_string_pretty(self).map_err(|e| Error::Other(e.to_string()))?;
+        paths::write_atomic(path, &text)?;
+        Ok(())
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let s = &self.settings;
+        for (name, v) in [
+            ("max_steps_simple", s.max_steps_simple),
+            ("max_steps_complex", s.max_steps_complex),
+        ] {
+            if !(MAX_STEPS_RANGE.0..=MAX_STEPS_RANGE.1).contains(&v) {
+                return Err(Error::Invalid(format!("{name} must be between 1 and 100.")));
+            }
+        }
+        if !(COMMAND_TIMEOUT_RANGE.0..=COMMAND_TIMEOUT_RANGE.1).contains(&s.command_timeout) {
+            return Err(Error::Invalid(format!(
+                "command_timeout must be between {} and {} seconds.",
+                COMMAND_TIMEOUT_RANGE.0, COMMAND_TIMEOUT_RANGE.1
+            )));
+        }
+        check_command_env(&s.command_env, &self.secret_env_keys())?;
+        check_git_identity(&s.git_name, &s.git_email)?;
+        for (id, m) in &self.models {
+            if id.trim().is_empty() {
+                return Err(Error::Invalid("A model id is empty.".into()));
+            }
+            if !m.env_key.is_empty() {
+                validate_env_key(&m.env_key)?;
+            }
+            for v in [m.input_cost_per_mtok, m.output_cost_per_mtok, m.cached_input_cost_per_mtok]
+                .into_iter()
+                .flatten()
+            {
+                if v < 0.0 || !v.is_finite() {
+                    return Err(Error::Invalid(format!("{id}: prices must not be negative.")));
+                }
+            }
+            if !m.api_base.is_empty() {
+                validate_api_base(&m.api_base)?;
+            }
+        }
+        for (role, id) in [
+            ("simple", &self.routing.simple),
+            ("complex", &self.routing.complex),
+            ("conductor", &self.routing.conductor),
+        ] {
+            if id.is_empty() || (role == "conductor" && id == CONDUCTOR_OFF) {
+                continue;
+            }
+            if !self.models.contains_key(id) {
+                return Err(Error::Invalid(format!(
+                    "routing.{role}: '{id}' is not a configured model."
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Step limit for a tier ("complex" for anything that isn't "simple").
+    pub fn max_steps(&self, tier: &str) -> u32 {
+        if tier == "simple" {
+            self.settings.max_steps_simple
+        } else {
+            self.settings.max_steps_complex
+        }
+    }
+
+    pub fn thinking_for(&self, model: &str) -> Thinking {
+        self.models.get(model).map(|m| m.thinking).unwrap_or_default()
+    }
+
+    /// Variable names that hold provider keys (never passed to commands).
+    pub fn secret_env_keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self
+            .models
+            .values()
+            .map(|m| m.env_key.clone())
+            .filter(|k| !k.is_empty())
+            .collect();
+        keys.sort();
+        keys.dedup();
+        keys
+    }
+
+    /// This config with the project's own overrides on top. Overrides that
+    /// are invalid (a model that isn't configured, a value out of range) are
+    /// skipped and reported in the second value, so a bad project file never
+    /// stops omx from starting.
+    pub fn with_project(&self, project_dir: &Path) -> Result<(Config, Vec<String>)> {
+        let path = paths::project_config(project_dir);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((self.clone(), Vec::new()));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let file: ProjectFile = toml::from_str(&text).map_err(|e| Error::Config {
+            path: path.display().to_string(),
+            message: e.to_string(),
+        })?;
+        let mut out = self.clone();
+        let mut ignored = Vec::new();
+        for (role, value, slot) in [
+            ("conductor", file.routing.conductor, &mut out.routing.conductor),
+            ("simple", file.routing.simple, &mut out.routing.simple),
+            ("complex", file.routing.complex, &mut out.routing.complex),
+        ] {
+            let Some(v) = value else { continue };
+            if (role == "conductor" && v == CONDUCTOR_OFF) || self.models.contains_key(&v) {
+                *slot = v;
+            } else {
+                ignored.push(format!("routing.{role}: '{v}' is not a configured model"));
+            }
+        }
+        for (key, value) in &file.settings {
+            let range = match key.as_str() {
+                "max_steps_simple" | "max_steps_complex" => MAX_STEPS_RANGE,
+                "command_timeout" => COMMAND_TIMEOUT_RANGE,
+                _ => {
+                    ignored.push(format!("settings.{key}: can't be set per project"));
+                    continue;
+                }
+            };
+            let n = value
+                .as_integer()
+                .filter(|n| (range.0 as i64..=range.1 as i64).contains(n));
+            let Some(n) = n else {
+                ignored.push(format!(
+                    "settings.{key}: must be a whole number from {} to {}",
+                    range.0, range.1
+                ));
+                continue;
+            };
+            let n = n as u32;
+            match key.as_str() {
+                "max_steps_simple" => out.settings.max_steps_simple = n,
+                "max_steps_complex" => out.settings.max_steps_complex = n,
+                _ => out.settings.command_timeout = n,
+            }
+        }
+        Ok((out, ignored))
+    }
+}
+
+// ---------------------------------------------------------------- validation
+
+/// `UPPER_SNAKE_CASE` ending in a key-like suffix (`security.validate_env_key`).
+pub fn validate_env_key(key: &str) -> Result<()> {
+    const SUFFIXES: [&str; 4] = ["_API_KEY", "_KEY", "_TOKEN", "_API_BASE"];
+    let shape_ok = !key.is_empty()
+        && key.len() <= 63
+        && key.starts_with(|c: char| c.is_ascii_uppercase())
+        && key
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+    if !shape_ok || !SUFFIXES.iter().any(|s| key.ends_with(s)) {
+        return Err(Error::Invalid(format!(
+            "Invalid env key '{key}': use UPPER_SNAKE_CASE ending in one of {}.",
+            SUFFIXES.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+pub fn validate_env_value(value: &str) -> Result<()> {
+    if value.contains(['\n', '\r', '\0']) {
+        return Err(Error::Invalid("Value must not contain newlines or NUL bytes.".into()));
+    }
+    Ok(())
+}
+
+/// http(s), a host, no user:password, no query or fragment.
+pub fn validate_api_base(url: &str) -> Result<()> {
+    let bad = |m: &str| Err(Error::Invalid(m.to_string()));
+    if url.len() > 300 || url.chars().any(char::is_whitespace) {
+        return bad("The base URL is too long or has spaces.");
+    }
+    let rest = match url.split_once("://") {
+        Some(("http" | "https", rest)) => rest,
+        _ => return bad("The base URL must start with https:// (or http:// for a server on your network)."),
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() {
+        return bad("The base URL must name a host, e.g. https://api.example.com/v1.");
+    }
+    if authority.contains('@') {
+        return bad("Don't put a user name or password in the base URL; the key goes in secrets.env.");
+    }
+    if url.contains(['?', '#']) {
+        return bad("The base URL can't have ?query or #fragment parts.");
+    }
+    Ok(())
+}
+
+/// Variables every model-run command gets (when omx has them).
+pub const BASE_COMMAND_ENV: &[&str] = &[
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LANGUAGE", "TERM", "TZ", "COLORTERM",
+    "NO_COLOR",
+];
+
+/// The extra variable names commands may see. Keys and tokens can never be
+/// passed on (`config_manager.check_command_env`).
+pub fn check_command_env(names: &[String], secret_keys: &[String]) -> Result<()> {
+    for name in names {
+        let valid = !name.is_empty()
+            && name.len() <= 64
+            && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !valid {
+            return Err(Error::Invalid(format!("'{name}' is not a valid variable name.")));
+        }
+        if secret_keys.contains(name)
+            || name.ends_with("_API_KEY")
+            || name.ends_with("_TOKEN")
+            || name.starts_with("OMX_")
+            || name.starts_with("OPTIMUX_")
+            || name == "GH_TOKEN"
+            || name == "GITHUB_TOKEN"
+        {
+            return Err(Error::Invalid(format!(
+                "{name} holds a key or omx setting and can't be given to commands."
+            )));
+        }
+        if ["LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "BASH_ENV", "ENV", "PROMPT_COMMAND"]
+            .contains(&name.as_str())
+        {
+            return Err(Error::Invalid(format!(
+                "{name} changes how every program starts; it can't be passed to commands."
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Commit name and email: both or neither, no control characters.
+pub fn check_git_identity(name: &str, email: &str) -> Result<()> {
+    let (name, email) = (name.trim(), email.trim());
+    let ctrl = |c: char| (c as u32) < 32 || c as u32 == 127;
+    if name.chars().any(|c| ctrl(c) || c == '<' || c == '>') || name.chars().count() > 100 {
+        return Err(Error::Invalid(
+            "The commit name can't contain < > or control characters (100 characters at most).".into(),
+        ));
+    }
+    if !email.is_empty() {
+        let ok = email.len() <= 200
+            && !email.chars().any(|c| ctrl(c) || c.is_whitespace() || c == '<' || c == '>')
+            && email.matches('@').count() == 1
+            && !email.starts_with('@')
+            && !email.ends_with('@');
+        if !ok {
+            return Err(Error::Invalid(format!("'{email}' isn't an email address.")));
+        }
+    }
+    if name.is_empty() != email.is_empty() {
+        return Err(Error::Invalid("Set both the commit name and email, or neither.".into()));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- secrets.env
+
+/// The keys in `secrets.env`, in file order.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Secrets {
+    entries: Vec<(String, String)>,
+}
+
+impl Secrets {
+    pub fn load(path: &Path) -> Result<Self> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Ok(Self::parse(&text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Secrets::default()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// `KEY=value` lines; blank lines, `#` comments and `export ` prefixes
+    /// are allowed, and one pair of matching quotes around a value is removed.
+    pub fn parse(text: &str) -> Self {
+        let mut entries: Vec<(String, String)> = Vec::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let line = line.strip_prefix("export ").unwrap_or(line);
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let k = k.trim().to_string();
+            let mut v = v.trim();
+            if v.len() >= 2
+                && ((v.starts_with('"') && v.ends_with('"'))
+                    || (v.starts_with('\'') && v.ends_with('\'')))
+            {
+                v = &v[1..v.len() - 1];
+            }
+            entries.retain(|(name, _)| *name != k);
+            entries.push((k, v.to_string()));
+        }
+        Secrets { entries }
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let text: String = self.entries.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
+        paths::write_private(path, &text)?;
+        Ok(())
+    }
+
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.entries
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+            .filter(|v| !v.is_empty())
+    }
+
+    pub fn set(&mut self, key: &str, value: &str) -> Result<()> {
+        validate_env_key(key)?;
+        validate_env_value(value)?;
+        let value = value.trim();
+        if value.is_empty() {
+            return Err(Error::Invalid("The key is empty.".into()));
+        }
+        match self.entries.iter_mut().find(|(k, _)| k == key) {
+            Some(e) => e.1 = value.to_string(),
+            None => self.entries.push((key.to_string(), value.to_string())),
+        }
+        Ok(())
+    }
+
+    pub fn remove(&mut self, key: &str) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|(k, _)| k != key);
+        before != self.entries.len()
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.entries.iter().map(|(k, _)| k.as_str())
+    }
+
+    /// The value of `key` from secrets.env, else from the environment.
+    pub fn lookup(&self, key: &str) -> Option<String> {
+        self.get(key)
+            .map(str::to_string)
+            .or_else(|| std::env::var(key).ok().filter(|v| !v.is_empty()))
+    }
+}
+
+/// The config and keys for one run of omx.
+#[derive(Debug, Clone)]
+pub struct Loaded {
+    pub paths: Paths,
+    pub config: Config,
+    pub secrets: Secrets,
+}
+
+impl Loaded {
+    pub fn load(paths: Paths) -> Result<Self> {
+        let config = Config::load(&paths.config())?;
+        let secrets = Secrets::load(&paths.secrets())?;
+        Ok(Loaded { paths, config, secrets })
+    }
+
+    /// The API key for a model: its own env key from secrets.env or the
+    /// shell. None when the model has no env key or it is unset.
+    pub fn api_key_for(&self, model: &str) -> Option<String> {
+        let env_key = &self.config.models.get(model)?.env_key;
+        if env_key.is_empty() {
+            return None;
+        }
+        self.secrets.lookup(env_key)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = r#"
+[routing]
+conductor = "gemini/gemini-3.6-flash"
+simple = "gemini/gemini-3.6-flash"
+complex = "anthropic/claude-sonnet-5-5"
+
+[settings]
+max_steps_simple = 6
+
+[models."gemini/gemini-3.6-flash"]
+name = "Gemini 3.6 Flash"
+env_key = "GEMINI_API_KEY"
+thinking = "minimal"
+
+[models."anthropic/claude-sonnet-5-5"]
+env_key = "ANTHROPIC_API_KEY"
+input_cost_per_mtok = 3.0
+output_cost_per_mtok = 15.0
+"#;
+
+    #[test]
+    fn parses_and_fills_defaults() {
+        let c = Config::parse(SAMPLE).unwrap();
+        assert_eq!(c.settings.max_steps_simple, 6);
+        assert_eq!(c.settings.max_steps_complex, 25);
+        assert_eq!(c.max_steps("simple"), 6);
+        assert_eq!(c.max_steps("override"), 25);
+        assert_eq!(c.thinking_for("gemini/gemini-3.6-flash"), Thinking::Minimal);
+        assert_eq!(c.thinking_for("anthropic/claude-sonnet-5-5"), Thinking::Default);
+        assert_eq!(c.settings.autonomy, Autonomy::Supervised);
+        assert!(c.settings.confirm_auto_escalate);
+    }
+
+    #[test]
+    fn roundtrips_through_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let c = Config::parse(SAMPLE).unwrap();
+        c.save(&path).unwrap();
+        assert_eq!(Config::load(&path).unwrap(), c);
+        assert_eq!(Config::load(&dir.path().join("none.toml")).unwrap(), Config::default());
+    }
+
+    #[test]
+    fn rejects_bad_values() {
+        let bad_steps = SAMPLE.replace("max_steps_simple = 6", "max_steps_simple = 0");
+        assert!(Config::parse(&bad_steps).unwrap_err().contains("max_steps_simple"));
+        let unknown_model = SAMPLE.replace("complex = \"anthropic/claude-sonnet-5-5\"", "complex = \"x/y\"");
+        assert!(Config::parse(&unknown_model).unwrap_err().contains("not a configured model"));
+        let off = SAMPLE.replace("conductor = \"gemini/gemini-3.6-flash\"", "conductor = \"off\"");
+        assert!(Config::parse(&off).unwrap().routing.conductor_off());
+        let typo = SAMPLE.replace("[settings]", "[settings]\nmax_step = 3");
+        assert!(Config::parse(&typo).is_err());
+        let neg = SAMPLE.replace("= 3.0", "= -1.0");
+        assert!(Config::parse(&neg).unwrap_err().contains("negative"));
+    }
+
+    #[test]
+    fn project_overrides_only_allowed_keys() {
+        let c = Config::parse(SAMPLE).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".omx")).unwrap();
+        std::fs::write(
+            paths::project_config(dir.path()),
+            r#"
+[routing]
+simple = "anthropic/claude-sonnet-5-5"
+complex = "nope/unknown"
+conductor = "off"
+[settings]
+max_steps_complex = 40
+command_timeout = 5
+autonomy = "auto"
+"#,
+        )
+        .unwrap();
+        let (p, ignored) = c.with_project(dir.path()).unwrap();
+        assert_eq!(p.routing.simple, "anthropic/claude-sonnet-5-5");
+        assert_eq!(p.routing.complex, "anthropic/claude-sonnet-5-5"); // unchanged
+        assert!(p.routing.conductor_off());
+        assert_eq!(p.settings.max_steps_complex, 40);
+        assert_eq!(p.settings.command_timeout, DEFAULT_COMMAND_TIMEOUT); // 5 out of range
+        assert_eq!(p.settings.autonomy, Autonomy::Supervised); // not allowed per project
+        assert_eq!(ignored.len(), 3, "{ignored:?}");
+        // no project file: same config
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(c.with_project(empty.path()).unwrap().0, c);
+    }
+
+    #[test]
+    fn env_keys_and_command_env() {
+        assert!(validate_env_key("ANTHROPIC_API_KEY").is_ok());
+        assert!(validate_env_key("OMX_GITHUB_TOKEN").is_ok());
+        assert!(validate_env_key("anthropic_api_key").is_err());
+        assert!(validate_env_key("PATH").is_err());
+        let secret = vec!["CLAUDE_KEY".to_string()];
+        assert!(check_command_env(&["CARGO_HOME".into()], &secret).is_ok());
+        for bad in ["CLAUDE_KEY", "OPENAI_API_KEY", "GH_TOKEN", "OMX_X", "LD_PRELOAD", "1BAD", "A-B"] {
+            assert!(check_command_env(&[bad.into()], &secret).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn api_base_and_git_identity() {
+        assert!(validate_api_base("https://api.example.com/v1").is_ok());
+        assert!(validate_api_base("http://localhost:11434").is_ok());
+        for bad in ["ftp://x", "https://", "https://u:p@h.com", "https://h.com/?a=1", "https://h .com"] {
+            assert!(validate_api_base(bad).is_err(), "{bad}");
+        }
+        assert!(check_git_identity("", "").is_ok());
+        assert!(check_git_identity("Ada", "ada@example.com").is_ok());
+        assert!(check_git_identity("Ada", "").is_err());
+        assert!(check_git_identity("A<b>", "a@b.c").is_err());
+        assert!(check_git_identity("Ada", "not-an-email").is_err());
+    }
+
+    #[test]
+    fn secrets_parse_set_save() {
+        let s = Secrets::parse("# keys\nexport A_API_KEY=\"one\"\nB_KEY=two\n\nB_KEY=three\nC_TOKEN=\n");
+        assert_eq!(s.get("A_API_KEY"), Some("one"));
+        assert_eq!(s.get("B_KEY"), Some("three"));
+        assert_eq!(s.get("C_TOKEN"), None);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secrets.env");
+        let mut s = Secrets::default();
+        s.set("X_API_KEY", " abc ").unwrap();
+        assert!(s.set("X_API_KEY", "a\nb").is_err());
+        assert!(s.set("bad", "v").is_err());
+        s.save(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "X_API_KEY=abc\n");
+        let mut back = Secrets::load(&path).unwrap();
+        assert_eq!(back.get("X_API_KEY"), Some("abc"));
+        assert!(back.remove("X_API_KEY"));
+        assert!(back.get("X_API_KEY").is_none());
+    }
+
+    #[test]
+    fn api_key_for_model_prefers_secrets_file() {
+        let config = Config::parse(SAMPLE).unwrap();
+        let mut secrets = Secrets::default();
+        secrets.set("ANTHROPIC_API_KEY", "from-file").unwrap();
+        let l = Loaded { paths: Paths::new("/nonexistent"), config, secrets };
+        assert_eq!(l.api_key_for("anthropic/claude-sonnet-5-5").as_deref(), Some("from-file"));
+        assert_eq!(l.api_key_for("unknown/model"), None);
+    }
+}
