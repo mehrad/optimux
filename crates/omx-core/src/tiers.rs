@@ -359,6 +359,13 @@ async fn run_request(
     let system = crate::prompt::executor_prompt(
         &ctx.tools.mask.mask_str(&memory),
         &ctx.tools.project.root.to_string_lossy(),
+        &format!(
+            "Conductor: {}. Simple: {}. Complex: {}. This reply: {model} ({}).",
+            ctx.config.routing.conductor,
+            ctx.config.routing.simple,
+            ctx.config.routing.complex,
+            seat.role()
+        ),
     );
     let mut messages = agent::build_messages(&system, &session.history, message);
     session.last_turn_ok = false;

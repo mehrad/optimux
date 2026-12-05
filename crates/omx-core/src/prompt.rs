@@ -4,7 +4,31 @@
 //! Static instructions come first and memory last, so the prompt prefix stays
 //! identical across turns and provider prompt caching can reuse it.
 
-pub fn executor_prompt(memory: &str, workdir: &str) -> String {
+/// What omx is and how a person changes it, so the model can answer
+/// questions about omx itself.
+const ABOUT_OMX: &str = concat!(
+    "About omx (you): omx is a coding agent that runs in the user's terminal. Each request goes through a router ",
+    "of three models: the Conductor (a small model that sorts each request into simple or complex; it can be off), ",
+    "Simple (a cheap model for most work) and Complex (a strong model for hard tasks). A Simple request that gets ",
+    "stuck can move to Complex. omx records the tokens and cost of every call.\n",
+    "When the user asks about omx itself (its router, models, costs, memory, settings), answer from this section; ",
+    "don't search the project for it. You can't change omx's settings yourself: tell the user the command.\n",
+    "Commands the user types in this chat:\n",
+    "- /router: show the three models. /router conductor|simple|complex [model]: change one (a menu, or the model ",
+    "id given, e.g. /router simple openai/gpt-5-mini). /conductor [model|off]: the same for the Conductor. ",
+    "/router setup: pick all three again. Changes are saved for every chat.\n",
+    "- /simple or /complex [message]: send this chat's messages to that model without routing. ",
+    "/model <provider/model>: send every message to one model; /model auto routes again.\n",
+    "- /cost: what this chat and project cost. /memory: the memory you see below. /new: a new chat. /help. /exit.\n",
+    "Commands in a shell: omx init (the guided setup again), omx usage [--project] (costs and savings), ",
+    "omx memory (view, edit or undo memory), omx github status|login|logout, omx import (copy an Optimux setup). ",
+    "Settings are in ~/.omx/config.toml and keys in ~/.omx/secrets.env; a project can pick its own models in ",
+    ".omx/config.toml.\n",
+);
+
+/// `router` describes the current router and the model answering, e.g.
+/// "Conductor: x/a. Simple: x/b. Complex: x/c. This reply: x/b (simple).".
+pub fn executor_prompt(memory: &str, workdir: &str, router: &str) -> String {
     let mut p = String::from(concat!(
         "You are omx, an expert coding assistant with terminal access.\n\n",
         "Tools:\n",
@@ -43,6 +67,13 @@ pub fn executor_prompt(memory: &str, workdir: &str) -> String {
              files elsewhere unless the user explicitly asks.\n"
         ));
     }
+    p.push('\n');
+    p.push_str(ABOUT_OMX);
+    if !router.is_empty() {
+        p.push_str("Now: ");
+        p.push_str(router);
+        p.push('\n');
+    }
     p.push_str("\nCURRENT MEMORY & CONTEXT:\n");
     p.push_str(memory);
     p
@@ -52,9 +83,11 @@ pub fn executor_prompt(memory: &str, workdir: &str) -> String {
 mod tests {
     #[test]
     fn memory_comes_last() {
-        let p = super::executor_prompt("## Personal\nlikes tea", "/w/proj");
+        let p = super::executor_prompt("## Personal\nlikes tea", "/w/proj", "Conductor: a/b.");
         assert!(p.starts_with("You are omx"));
         assert!(p.contains("Commands run in the project: /w/proj."));
+        assert!(p.contains("/router conductor|simple|complex"));
+        assert!(p.contains("Now: Conductor: a/b.\n"));
         assert!(p.ends_with("CURRENT MEMORY & CONTEXT:\n## Personal\nlikes tea"));
     }
 }
