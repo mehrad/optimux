@@ -1356,6 +1356,7 @@ dependencies = [
  "genai",
  "libc",
  "regex",
+ "reqwest",
  "rusqlite",
  "serde",
  "serde_json",

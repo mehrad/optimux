@@ -294,3 +294,41 @@ fn usage_with_no_calls() {
     let out = ok(&e.omx(&["usage"], ""));
     assert!(out.contains("No model calls yet."), "{out}");
 }
+
+#[test]
+fn model_commands_never_see_tokens_or_keys() {
+    let e = setup();
+    let (base, seen) = fake_server(vec![tool_call_sse("env"), text_sse("Done.")]);
+    write_config(&e.home, &base);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_omx"))
+        .current_dir(&e.repo)
+        .env("OMX_HOME", &e.home)
+        .env("NO_COLOR", "1")
+        .env("GH_TOKEN", "gho_fromtheshell0123456789")
+        .env("GITHUB_TOKEN", "ghp_fromtheshell0123456789")
+        .env("OPENAI_API_KEY", "sk-fromtheshell0123456789")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"show the environment\ny\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    let sent = seen.lock().unwrap()[1].to_string();
+    assert!(sent.contains("PATH="), "the command ran: {sent}");
+    for leaked in [
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "fromtheshell",
+        "ACME_API_KEY",
+        "acme-test-key",
+    ] {
+        assert!(!sent.contains(leaked), "{leaked} reached the model: {sent}");
+    }
+}

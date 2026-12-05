@@ -3,6 +3,7 @@
 
 mod app;
 mod chat;
+mod github_cmd;
 mod init_cmd;
 mod memory_cmd;
 mod usage_cmd;
@@ -43,6 +44,9 @@ enum Cmd {
         #[arg(long)]
         project: bool,
     },
+    /// GitHub sign-in: status, login, logout.
+    #[command(subcommand)]
+    Github(github_cmd::GithubCmd),
     /// Show, edit, undo, export or import memory.
     #[command(subcommand)]
     Memory(memory_cmd::MemoryCmd),
@@ -63,6 +67,7 @@ fn run() -> Result<()> {
         Some(Cmd::Import { from, force }) => import(&mut app, from, force),
         Some(Cmd::Usage { project }) => usage_cmd::run(&app, project),
         Some(Cmd::Memory(cmd)) => memory_cmd::run(&mut app, cmd),
+        Some(Cmd::Github(cmd)) => github_cmd::run(&mut app, cmd),
         None => {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()

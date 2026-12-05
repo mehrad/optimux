@@ -299,6 +299,9 @@ pub async fn run(app: &mut App) -> Result<()> {
             "routing isn't set up yet: run `omx init` (or `omx import` to copy Optimux's)."
         );
     }
+    if let Some(w) = crate::github_cmd::startup_warning(app).await {
+        println!("{}", style.warn(&w));
+    }
     let provider = GenaiProvider::from_loaded(&app.loaded);
     let cooldowns = Cooldowns::new();
     let mask = SecretMask::from_env(&app.loaded.secrets);

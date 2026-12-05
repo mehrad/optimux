@@ -8,6 +8,7 @@
 pub mod agent;
 pub mod config;
 pub mod error;
+pub mod github;
 pub mod import;
 pub mod llm;
 pub mod memory;
