@@ -43,9 +43,11 @@ The first run sets omx up by itself:
 1. If you used Optimux, it copies its memory, models, routing and keys from `~/.optimux` once. It only reads from that folder.
 2. Otherwise, if your environment has `OPENAI_API_KEY`, `GEMINI_API_KEY` or `DEEPSEEK_API_KEY`, omx uses that provider with no questions. Conductor and Simple get the provider's cheap models, and Complex gets its strongest.
 3. A Claude key (`ANTHROPIC_API_KEY`) is never used on its own. If it is the only key, omx asks first and reminds you to check that using it from a third-party tool fits Anthropic's terms for your account.
-4. If none of these apply, omx asks one question: the provider, then its key.
+4. If none of these apply, omx walks you through the router: for each role (Conductor, Simple, Complex) you pick a model from an arrow-key menu that shows its price. The first time you pick a provider, omx signs you in: it can open the provider's API-key page, you paste the key, and omx checks it with one free call. Each role can use a different provider.
 
-Run `omx init` at any time to change the provider, key or models.
+At a terminal this starts with omx's fish, drawn in color. With scripted input (a pipe), step 4 is one line-by-line question instead: the provider, then its key.
+
+Run `omx init` at any time to go through the router setup again. Set `OMX_NO_BROWSER=1` to never open a browser (omx doesn't over SSH either).
 
 ### Commands
 

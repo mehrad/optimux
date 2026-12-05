@@ -12,6 +12,10 @@ use crate::app::App;
 use crate::setup::{CLAUDE_TERMS_NOTE, PRESETS, Prompter, apply_models};
 
 pub fn run(app: &mut App) -> Result<()> {
+    if crate::wizard::available() {
+        crate::banner::print(crate::banner::Colors::detect());
+        return crate::wizard::run(app);
+    }
     let mut p = Prompter::new();
     let config = &mut app.loaded.config;
     println!("Set up omx: one provider and three models.");
