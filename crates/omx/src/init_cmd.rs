@@ -4,102 +4,12 @@
 //! Prompts read stdin, so it can be scripted; the key is read without echo
 //! when stdin is a terminal.
 
-use std::io::{BufRead, IsTerminal, Write};
-
 use anyhow::{Result, bail};
 use omx_core::config::validate_env_key;
 use omx_core::pricing::{self, PriceSource};
 
 use crate::app::App;
-
-struct Preset {
-    id: &'static str,
-    label: &'static str,
-    env_key: &'static str,
-    /// conductor, simple, complex
-    models: [&'static str; 3],
-}
-
-const PRESETS: &[Preset] = &[
-    Preset {
-        id: "anthropic",
-        label: "Anthropic (Claude)",
-        env_key: "ANTHROPIC_API_KEY",
-        models: [
-            "anthropic/claude-haiku-4-5",
-            "anthropic/claude-haiku-4-5",
-            "anthropic/claude-sonnet-5-5",
-        ],
-    },
-    Preset {
-        id: "openai",
-        label: "OpenAI",
-        env_key: "OPENAI_API_KEY",
-        models: ["openai/gpt-5-nano", "openai/gpt-5-mini", "openai/gpt-5"],
-    },
-    Preset {
-        id: "gemini",
-        label: "Google Gemini",
-        env_key: "GEMINI_API_KEY",
-        models: [
-            "gemini/gemini-3.6-flash",
-            "gemini/gemini-3.6-flash",
-            "gemini/gemini-3-pro-preview",
-        ],
-    },
-    Preset {
-        id: "deepseek",
-        label: "DeepSeek",
-        env_key: "DEEPSEEK_API_KEY",
-        models: [
-            "deepseek/deepseek-chat",
-            "deepseek/deepseek-chat",
-            "deepseek/deepseek-reasoner",
-        ],
-    },
-];
-
-struct Prompter {
-    lines: std::io::StdinLock<'static>,
-    tty: bool,
-}
-
-impl Prompter {
-    fn new() -> Self {
-        Prompter {
-            lines: std::io::stdin().lock(),
-            tty: std::io::stdin().is_terminal(),
-        }
-    }
-
-    fn ask(&mut self, prompt: &str, default: &str) -> Result<String> {
-        if default.is_empty() {
-            print!("{prompt}: ");
-        } else {
-            print!("{prompt} [{default}]: ");
-        }
-        std::io::stdout().flush()?;
-        let mut s = String::new();
-        if self.lines.read_line(&mut s)? == 0 {
-            bail!("input ended before setup finished");
-        }
-        let s = s.trim();
-        Ok(if s.is_empty() {
-            default.to_string()
-        } else {
-            s.to_string()
-        })
-    }
-
-    fn secret(&mut self, prompt: &str) -> Result<String> {
-        if self.tty {
-            return Ok(rpassword::prompt_password(format!("{prompt}: "))?
-                .trim()
-                .to_string());
-        }
-        self.ask(prompt, "")
-    }
-}
+use crate::setup::{CLAUDE_TERMS_NOTE, PRESETS, Prompter, apply_models};
 
 pub fn run(app: &mut App) -> Result<()> {
     let mut p = Prompter::new();
@@ -123,7 +33,12 @@ pub fn run(app: &mut App) -> Result<()> {
         .or_else(|| PRESETS.iter().find(|pr| pr.id == pick));
 
     let (env_key, defaults) = match preset {
-        Some(pr) => (pr.env_key.to_string(), pr.models.map(str::to_string)),
+        Some(pr) => {
+            if pr.id == "anthropic" {
+                println!("{CLAUDE_TERMS_NOTE}");
+            }
+            (pr.env_key.to_string(), pr.models.map(str::to_string))
+        }
         None => {
             let key = p.ask(
                 "Name of the variable that holds the key (e.g. OPENROUTER_API_KEY)",
@@ -157,18 +72,11 @@ pub fn run(app: &mut App) -> Result<()> {
     if simple.is_empty() || complex.is_empty() || conductor.is_empty() {
         bail!("all three models are needed (the Conductor may be \"off\")");
     }
-    config.routing.conductor = conductor.clone();
-    config.routing.simple = simple.clone();
-    config.routing.complex = complex.clone();
-    for id in [&conductor, &simple, &complex] {
-        if id == "off" {
-            continue;
-        }
-        let entry = config.models.entry(id.clone()).or_default();
-        if entry.env_key.is_empty() {
-            entry.env_key = env_key.clone();
-        }
-    }
+    apply_models(
+        config,
+        &env_key,
+        &[conductor, simple.clone(), complex.clone()],
+    );
     // A model the price list doesn't know: ask for its prices, so costs and savings show
     for id in [&simple, &complex] {
         if let (PriceSource::Unknown, _) = pricing::prices_for(config, id) {

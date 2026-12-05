@@ -283,6 +283,7 @@ fn cost_line(label: &str, entries: &[usage::Entry]) -> String {
 }
 
 pub async fn run(app: &mut App) -> Result<()> {
+    crate::setup::ensure_setup(app)?;
     let (config, ignored) = app.effective_config()?;
     let style = Style::new();
     for i in &ignored {
@@ -296,7 +297,7 @@ pub async fn run(app: &mut App) -> Result<()> {
         || config.routing.conductor.is_empty()
     {
         anyhow::bail!(
-            "routing isn't set up yet: run `omx init` (or `omx import` to copy Optimux's)."
+            "routing isn't complete: run `omx init` to pick the Conductor, Simple and Complex models."
         );
     }
     if let Some(w) = crate::github_cmd::startup_warning(app).await {

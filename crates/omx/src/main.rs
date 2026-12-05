@@ -6,6 +6,7 @@ mod chat;
 mod github_cmd;
 mod init_cmd;
 mod memory_cmd;
+mod setup;
 mod usage_cmd;
 
 use std::path::PathBuf;
@@ -18,7 +19,7 @@ use clap::{Parser, Subcommand};
     name = "omx",
     version,
     about = "Terminal coding agent with cheap/strong model routing",
-    long_about = "Terminal coding agent with cheap/strong model routing.\n\nRun `omx` in a project folder to chat. Run `omx init` first to pick a provider and models."
+    long_about = "Terminal coding agent with cheap/strong model routing.\n\nRun `omx` in a project folder to chat. The first run sets omx up: it copies Optimux's setup if there is one, else uses a provider key from the environment, else asks for one. Run `omx init` to change the provider or models."
 )]
 struct Cli {
     #[command(subcommand)]

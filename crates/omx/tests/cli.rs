@@ -30,14 +30,35 @@ fn setup() -> Env {
     }
 }
 
+/// Provider keys a developer's shell may hold; tests start without them.
+const PROVIDER_KEYS: [&str; 4] = [
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "DEEPSEEK_API_KEY",
+];
+
 impl Env {
     fn omx(&self, args: &[&str], stdin: &str) -> Output {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_omx"))
-            .args(args)
+        self.omx_with(args, stdin, &[])
+    }
+
+    /// Run omx with only `vars` as provider keys, and an Optimux home that
+    /// doesn't exist unless a test makes it (never the real ~/.optimux).
+    fn omx_with(&self, args: &[&str], stdin: &str, vars: &[(&str, &str)]) -> Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_omx"));
+        cmd.args(args)
             .current_dir(&self.repo)
             .env("OMX_HOME", &self.home)
-            .env("NO_COLOR", "1")
-            .env_remove("OPTIMUX_HOME")
+            .env("OPTIMUX_HOME", self.root.join("optimux"))
+            .env("NO_COLOR", "1");
+        for k in PROVIDER_KEYS {
+            cmd.env_remove(k);
+        }
+        for (k, v) in vars {
+            cmd.env(k, v);
+        }
+        let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -195,12 +216,120 @@ fn chat_runs_an_approved_command_and_records_usage() {
     );
 }
 
+fn config_of(e: &Env) -> String {
+    std::fs::read_to_string(e.home.join("config.toml")).unwrap_or_default()
+}
+
 #[test]
-fn chat_without_routing_says_to_run_init() {
+fn first_run_with_nothing_and_no_input_explains_what_to_do() {
     let e = setup();
     let o = e.omx(&[], "");
     assert!(!o.status.success());
-    assert!(text(&o).contains("omx init"), "{}", text(&o));
+    let out = text(&o);
+    assert!(
+        out.contains("Provider") && out.contains("omx init"),
+        "{out}"
+    );
+    assert!(out.contains("OPENAI_API_KEY"), "{out}");
+}
+
+#[test]
+fn first_run_uses_a_key_from_the_environment_without_asking() {
+    let e = setup();
+    let out = ok(&e.omx_with(&[], "/exit\n", &[("GEMINI_API_KEY", "gm-0123456789")]));
+    assert!(
+        out.contains("Set up omx with Google Gemini (GEMINI_API_KEY)"),
+        "{out}"
+    );
+    assert!(!out.contains("Provider"), "no questions: {out}");
+    assert!(out.contains("Type /help"), "the chat started: {out}");
+    let config = config_of(&e);
+    assert!(
+        config.contains("complex = \"gemini/gemini-3.1-pro-preview\""),
+        "{config}"
+    );
+    // the key stays in the environment; omx doesn't copy it
+    let secrets = std::fs::read_to_string(e.home.join("secrets.env")).unwrap_or_default();
+    assert!(!secrets.contains("gm-0123456789"), "{secrets}");
+    // set up once: the next run just starts
+    let again = ok(&e.omx_with(&[], "/exit\n", &[("GEMINI_API_KEY", "gm-0123456789")]));
+    assert!(!again.contains("Set up omx"), "{again}");
+}
+
+#[test]
+fn first_run_prefers_another_key_over_claude() {
+    let e = setup();
+    let out = ok(&e.omx_with(
+        &[],
+        "/exit\n",
+        &[
+            ("ANTHROPIC_API_KEY", "sk-ant-0123456789"),
+            ("DEEPSEEK_API_KEY", "ds-0123456789"),
+        ],
+    ));
+    assert!(out.contains("Set up omx with DeepSeek"), "{out}");
+    assert!(!out.contains("Anthropic's terms"), "{out}");
+}
+
+#[test]
+fn first_run_asks_before_using_a_claude_key() {
+    let e = setup();
+    let claude = [("ANTHROPIC_API_KEY", "sk-ant-0123456789")];
+    // declined: falls back to the provider question; input ends there
+    let no = e.omx_with(&[], "n\n", &claude);
+    let out = text(&no);
+    assert!(!no.status.success(), "{out}");
+    assert!(out.contains("Anthropic's terms"), "{out}");
+    assert!(out.contains("Provider"), "{out}");
+    assert!(!config_of(&e).contains("claude"), "nothing saved");
+    // accepted
+    let out = ok(&e.omx_with(&[], "y\n/exit\n", &claude));
+    assert!(out.contains("Set up omx with Anthropic"), "{out}");
+    assert!(
+        config_of(&e).contains("complex = \"anthropic/claude-opus-5-5\""),
+        "{}",
+        config_of(&e)
+    );
+}
+
+#[test]
+fn first_run_with_nothing_asks_one_provider_and_key_question() {
+    let e = setup();
+    // OpenAI is the default; then the key; then the chat
+    let out = ok(&e.omx(&[], "\nsk-test-0123456789\n/exit\n"));
+    assert_eq!(out.matches("Provider [").count(), 1, "{out}");
+    assert!(!out.contains("model ["), "no model questions: {out}");
+    assert!(out.contains("Set up omx with OpenAI"), "{out}");
+    assert!(out.contains("Type /help"), "{out}");
+    let secrets = std::fs::read_to_string(e.home.join("secrets.env")).unwrap();
+    assert!(
+        secrets.contains("OPENAI_API_KEY=sk-test-0123456789"),
+        "{secrets}"
+    );
+    assert!(config_of(&e).contains("complex = \"openai/gpt-5.6\""));
+}
+
+#[test]
+fn first_run_copies_an_optimux_home() {
+    let e = setup();
+    let src = e.root.join("optimux");
+    std::fs::create_dir_all(src.join("config")).unwrap();
+    std::fs::write(
+        src.join("config/routing.json"),
+        r#"{"conductor_model": "off", "simple_model": "deepseek/deepseek-chat", "complex_model": "deepseek/deepseek-reasoner"}"#,
+    )
+    .unwrap();
+    std::fs::write(src.join("secrets.env"), "DEEPSEEK_API_KEY=ds-0123456789\n").unwrap();
+    // an environment key is ignored when Optimux's setup is complete
+    let out = ok(&e.omx_with(&[], "/exit\n", &[("OPENAI_API_KEY", "sk-0123456789")]));
+    assert!(out.contains("Copied your Optimux setup"), "{out}");
+    assert!(!out.contains("Set up omx with"), "{out}");
+    assert!(out.contains("deepseek/deepseek-reasoner"), "{out}");
+    let secrets = std::fs::read_to_string(e.home.join("secrets.env")).unwrap();
+    assert!(
+        secrets.contains("DEEPSEEK_API_KEY=ds-0123456789"),
+        "{secrets}"
+    );
 }
 
 #[test]
@@ -222,9 +351,10 @@ fn init_writes_config_and_a_private_key_file() {
     // Anthropic; key; default models; prices for the unlisted Complex model
     let out = ok(&e.omx(&["init"], "1\nsk-ant-test-0123456789\n\n\n\n3\n15\n"));
     assert!(out.contains("Saved"), "{out}");
+    assert!(out.contains("Anthropic's terms"), "{out}");
     let config = std::fs::read_to_string(e.home.join("config.toml")).unwrap();
     assert!(
-        config.contains("complex = \"anthropic/claude-sonnet-5-5\""),
+        config.contains("complex = \"anthropic/claude-opus-5-5\""),
         "{config}"
     );
     assert!(config.contains("input_cost_per_mtok = 3.0"), "{config}");
