@@ -18,36 +18,36 @@ use omx_core::config::Config;
 
 use crate::app::App;
 
+#[derive(Debug, PartialEq)]
 pub struct Preset {
     pub id: &'static str,
     pub label: &'static str,
+    /// For menus: "OpenAI", "Claude".
+    pub short: &'static str,
     pub env_key: &'static str,
+    /// Where to create an API key.
+    pub key_url: &'static str,
     /// conductor, simple, complex: cheap models for the first two and the
     /// provider's strongest for Complex.
     pub models: [&'static str; 3],
 }
 
+/// Claude is last: it is never picked on its own (see [`CLAUDE_TERMS_NOTE`]).
 pub const PRESETS: &[Preset] = &[
-    Preset {
-        id: "anthropic",
-        label: "Anthropic (Claude)",
-        env_key: "ANTHROPIC_API_KEY",
-        models: [
-            "anthropic/claude-haiku-4-5",
-            "anthropic/claude-haiku-4-5",
-            "anthropic/claude-opus-5-5",
-        ],
-    },
     Preset {
         id: "openai",
         label: "OpenAI",
+        short: "OpenAI",
         env_key: "OPENAI_API_KEY",
+        key_url: "https://platform.openai.com/api-keys",
         models: ["openai/gpt-5-nano", "openai/gpt-5-mini", "openai/gpt-5.6"],
     },
     Preset {
         id: "gemini",
         label: "Google Gemini",
+        short: "Gemini",
         env_key: "GEMINI_API_KEY",
+        key_url: "https://aistudio.google.com/apikey",
         models: [
             "gemini/gemini-3.6-flash",
             "gemini/gemini-3.6-flash",
@@ -57,11 +57,25 @@ pub const PRESETS: &[Preset] = &[
     Preset {
         id: "deepseek",
         label: "DeepSeek",
+        short: "DeepSeek",
         env_key: "DEEPSEEK_API_KEY",
+        key_url: "https://platform.deepseek.com/api_keys",
         models: [
             "deepseek/deepseek-chat",
             "deepseek/deepseek-chat",
             "deepseek/deepseek-v4-pro",
+        ],
+    },
+    Preset {
+        id: "anthropic",
+        label: "Anthropic (Claude)",
+        short: "Claude",
+        env_key: "ANTHROPIC_API_KEY",
+        key_url: "https://console.anthropic.com/settings/keys",
+        models: [
+            "anthropic/claude-haiku-4-5",
+            "anthropic/claude-haiku-4-5",
+            "anthropic/claude-opus-5-5",
         ],
     },
 ];
@@ -131,21 +145,33 @@ pub fn routing_ready(config: &Config) -> bool {
 /// Set routing to `models` and tie each model to `env_key` (a model that
 /// already names its own key keeps it).
 pub fn apply_models(config: &mut Config, env_key: &str, models: &[String; 3]) {
-    config.routing.conductor = models[0].clone();
-    config.routing.simple = models[1].clone();
-    config.routing.complex = models[2].clone();
-    for id in models {
-        if id == "off" {
+    set_models(
+        config,
+        &models.clone().map(|id| crate::wizard::Pick {
+            id,
+            env_key: env_key.to_string(),
+        }),
+    );
+}
+
+/// Set routing to the three picks, each with its own key variable (a model
+/// that already names its own key keeps it).
+pub fn set_models(config: &mut Config, picks: &[crate::wizard::Pick; 3]) {
+    config.routing.conductor = picks[0].id.clone();
+    config.routing.simple = picks[1].id.clone();
+    config.routing.complex = picks[2].id.clone();
+    for p in picks {
+        if p.id == "off" {
             continue;
         }
-        let entry = config.models.entry(id.clone()).or_default();
+        let entry = config.models.entry(p.id.clone()).or_default();
         if entry.env_key.is_empty() {
-            entry.env_key = env_key.to_string();
+            entry.env_key = p.env_key.clone();
         }
     }
 }
 
-fn has_key(app: &App, env_key: &str) -> bool {
+pub fn has_key(app: &App, env_key: &str) -> bool {
     app.loaded
         .secrets
         .get(env_key)
@@ -153,7 +179,7 @@ fn has_key(app: &App, env_key: &str) -> bool {
         || std::env::var_os(env_key).is_some_and(|v| !v.is_empty())
 }
 
-fn save(app: &App) -> Result<()> {
+pub fn save(app: &App) -> Result<()> {
     app.loaded.config.validate()?;
     app.loaded.config.save(&app.loaded.paths.config())?;
     app.loaded.secrets.save(&app.loaded.paths.secrets())?;
@@ -167,10 +193,15 @@ fn use_preset(app: &mut App, pr: &Preset) -> Result<()> {
         &pr.models.map(str::to_string),
     );
     save(app)?;
-    println!(
-        "Set up omx with {} ({}). Change it any time with `omx init`.",
-        pr.label, pr.env_key
-    );
+    if crate::wizard::available() {
+        println!("  ✓ Signed in to {} with {}.", pr.label, pr.env_key);
+        crate::wizard::print_router(app);
+    } else {
+        println!(
+            "Set up omx with {} ({}). Change it any time with `omx init`.",
+            pr.label, pr.env_key
+        );
+    }
     Ok(())
 }
 
@@ -179,6 +210,10 @@ fn use_preset(app: &mut App, pr: &Preset) -> Result<()> {
 pub fn ensure_setup(app: &mut App) -> Result<bool> {
     if routing_ready(&app.loaded.config) {
         return Ok(false);
+    }
+    let tty = crate::wizard::available();
+    if tty {
+        crate::banner::print(crate::banner::Colors::detect());
     }
 
     // 1. Optimux's settings, once.
@@ -200,7 +235,8 @@ pub fn ensure_setup(app: &mut App) -> Result<bool> {
             Ok(report) => {
                 save(app)?;
                 println!(
-                    "Copied your Optimux setup from {} ({} items; nothing there was changed).",
+                    "{}Copied your Optimux setup from {} ({} items; nothing there was changed).",
+                    if tty { "  ✓ " } else { "" },
                     src.display(),
                     report.copied.len()
                 );
@@ -220,18 +256,35 @@ pub fn ensure_setup(app: &mut App) -> Result<bool> {
         use_preset(app, pr)?;
         return Ok(true);
     }
-    let mut p = Prompter::new();
     let claude = preset("anthropic");
     if has_key(app, claude.env_key) {
         println!("Found {} and no other provider key.", claude.env_key);
         println!("{CLAUDE_TERMS_NOTE}");
-        if p.yes("Use it")? {
+        let yes = if tty {
+            dialoguer::Confirm::with_theme(&dialoguer::theme::ColorfulTheme::default())
+                .with_prompt("Use your Claude key?")
+                .default(false)
+                .interact()
+                .map_err(|e| {
+                    let _ = console::Term::stderr().show_cursor();
+                    anyhow::anyhow!("setup cancelled: {e}")
+                })?
+        } else {
+            Prompter::new().yes("Use it")?
+        };
+        if yes {
             use_preset(app, claude)?;
             return Ok(true);
         }
     }
 
-    // 3. Nothing usable: the one question.
+    // 3. Nothing usable: guided setup at a terminal.
+    if tty {
+        crate::wizard::run(app)?;
+        return Ok(true);
+    }
+    // ...or one question when input is scripted.
+    let mut p = Prompter::new();
     println!("omx needs a model provider and its API key.");
     for (i, pr) in PRESETS.iter().enumerate() {
         println!("  {}. {}", i + 1, pr.label);

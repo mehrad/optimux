@@ -11,6 +11,7 @@ pub mod config;
 pub mod error;
 pub mod github;
 pub mod import;
+pub mod keycheck;
 pub mod llm;
 pub mod memory;
 pub mod paths;

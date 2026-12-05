@@ -349,7 +349,7 @@ fn a_declined_command_is_not_run() {
 fn init_writes_config_and_a_private_key_file() {
     let e = setup();
     // Anthropic; key; default models; prices for the unlisted Complex model
-    let out = ok(&e.omx(&["init"], "1\nsk-ant-test-0123456789\n\n\n\n3\n15\n"));
+    let out = ok(&e.omx(&["init"], "4\nsk-ant-test-0123456789\n\n\n\n3\n15\n"));
     assert!(out.contains("Saved"), "{out}");
     assert!(out.contains("Anthropic's terms"), "{out}");
     let config = std::fs::read_to_string(e.home.join("config.toml")).unwrap();

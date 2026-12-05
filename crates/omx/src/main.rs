@@ -2,12 +2,14 @@
 //! strong model. No server: everything runs in this process.
 
 mod app;
+mod banner;
 mod chat;
 mod github_cmd;
 mod init_cmd;
 mod memory_cmd;
 mod setup;
 mod usage_cmd;
+mod wizard;
 
 use std::path::PathBuf;
 
