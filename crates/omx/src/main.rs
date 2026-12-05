@@ -3,7 +3,11 @@
 use clap::Parser;
 
 #[derive(Parser)]
-#[command(name = "omx", version, about = "Terminal coding agent with cheap/strong model routing")]
+#[command(
+    name = "omx",
+    version,
+    about = "Terminal coding agent with cheap/strong model routing"
+)]
 struct Cli {}
 
 fn main() -> anyhow::Result<()> {

@@ -223,12 +223,18 @@ impl Config {
             if !m.env_key.is_empty() {
                 validate_env_key(&m.env_key)?;
             }
-            for v in [m.input_cost_per_mtok, m.output_cost_per_mtok, m.cached_input_cost_per_mtok]
-                .into_iter()
-                .flatten()
+            for v in [
+                m.input_cost_per_mtok,
+                m.output_cost_per_mtok,
+                m.cached_input_cost_per_mtok,
+            ]
+            .into_iter()
+            .flatten()
             {
                 if v < 0.0 || !v.is_finite() {
-                    return Err(Error::Invalid(format!("{id}: prices must not be negative.")));
+                    return Err(Error::Invalid(format!(
+                        "{id}: prices must not be negative."
+                    )));
                 }
             }
             if !m.api_base.is_empty() {
@@ -262,7 +268,10 @@ impl Config {
     }
 
     pub fn thinking_for(&self, model: &str) -> Thinking {
-        self.models.get(model).map(|m| m.thinking).unwrap_or_default()
+        self.models
+            .get(model)
+            .map(|m| m.thinking)
+            .unwrap_or_default()
     }
 
     /// Variable names that hold provider keys (never passed to commands).
@@ -298,7 +307,11 @@ impl Config {
         let mut out = self.clone();
         let mut ignored = Vec::new();
         for (role, value, slot) in [
-            ("conductor", file.routing.conductor, &mut out.routing.conductor),
+            (
+                "conductor",
+                file.routing.conductor,
+                &mut out.routing.conductor,
+            ),
             ("simple", file.routing.simple, &mut out.routing.simple),
             ("complex", file.routing.complex, &mut out.routing.complex),
         ] {
@@ -361,7 +374,9 @@ pub fn validate_env_key(key: &str) -> Result<()> {
 
 pub fn validate_env_value(value: &str) -> Result<()> {
     if value.contains(['\n', '\r', '\0']) {
-        return Err(Error::Invalid("Value must not contain newlines or NUL bytes.".into()));
+        return Err(Error::Invalid(
+            "Value must not contain newlines or NUL bytes.".into(),
+        ));
     }
     Ok(())
 }
@@ -374,14 +389,20 @@ pub fn validate_api_base(url: &str) -> Result<()> {
     }
     let rest = match url.split_once("://") {
         Some(("http" | "https", rest)) => rest,
-        _ => return bad("The base URL must start with https:// (or http:// for a server on your network)."),
+        _ => {
+            return bad(
+                "The base URL must start with https:// (or http:// for a server on your network).",
+            );
+        }
     };
     let authority = rest.split('/').next().unwrap_or("");
     if authority.is_empty() {
         return bad("The base URL must name a host, e.g. https://api.example.com/v1.");
     }
     if authority.contains('@') {
-        return bad("Don't put a user name or password in the base URL; the key goes in secrets.env.");
+        return bad(
+            "Don't put a user name or password in the base URL; the key goes in secrets.env.",
+        );
     }
     if url.contains(['?', '#']) {
         return bad("The base URL can't have ?query or #fragment parts.");
@@ -391,7 +412,16 @@ pub fn validate_api_base(url: &str) -> Result<()> {
 
 /// Variables every model-run command gets (when omx has them).
 pub const BASE_COMMAND_ENV: &[&str] = &[
-    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LANGUAGE", "TERM", "TZ", "COLORTERM",
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LANGUAGE",
+    "TERM",
+    "TZ",
+    "COLORTERM",
     "NO_COLOR",
 ];
 
@@ -404,7 +434,9 @@ pub fn check_command_env(names: &[String], secret_keys: &[String]) -> Result<()>
             && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
             && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
         if !valid {
-            return Err(Error::Invalid(format!("'{name}' is not a valid variable name.")));
+            return Err(Error::Invalid(format!(
+                "'{name}' is not a valid variable name."
+            )));
         }
         if secret_keys.contains(name)
             || name.ends_with("_API_KEY")
@@ -418,8 +450,15 @@ pub fn check_command_env(names: &[String], secret_keys: &[String]) -> Result<()>
                 "{name} holds a key or omx setting and can't be given to commands."
             )));
         }
-        if ["LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "BASH_ENV", "ENV", "PROMPT_COMMAND"]
-            .contains(&name.as_str())
+        if [
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "DYLD_INSERT_LIBRARIES",
+            "BASH_ENV",
+            "ENV",
+            "PROMPT_COMMAND",
+        ]
+        .contains(&name.as_str())
         {
             return Err(Error::Invalid(format!(
                 "{name} changes how every program starts; it can't be passed to commands."
@@ -435,12 +474,15 @@ pub fn check_git_identity(name: &str, email: &str) -> Result<()> {
     let ctrl = |c: char| (c as u32) < 32 || c as u32 == 127;
     if name.chars().any(|c| ctrl(c) || c == '<' || c == '>') || name.chars().count() > 100 {
         return Err(Error::Invalid(
-            "The commit name can't contain < > or control characters (100 characters at most).".into(),
+            "The commit name can't contain < > or control characters (100 characters at most)."
+                .into(),
         ));
     }
     if !email.is_empty() {
         let ok = email.len() <= 200
-            && !email.chars().any(|c| ctrl(c) || c.is_whitespace() || c == '<' || c == '>')
+            && !email
+                .chars()
+                .any(|c| ctrl(c) || c.is_whitespace() || c == '<' || c == '>')
             && email.matches('@').count() == 1
             && !email.starts_with('@')
             && !email.ends_with('@');
@@ -449,7 +491,9 @@ pub fn check_git_identity(name: &str, email: &str) -> Result<()> {
         }
     }
     if name.is_empty() != email.is_empty() {
-        return Err(Error::Invalid("Set both the commit name and email, or neither.".into()));
+        return Err(Error::Invalid(
+            "Set both the commit name and email, or neither.".into(),
+        ));
     }
     Ok(())
 }
@@ -481,7 +525,9 @@ impl Secrets {
                 continue;
             }
             let line = line.strip_prefix("export ").unwrap_or(line);
-            let Some((k, v)) = line.split_once('=') else { continue };
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
             let k = k.trim().to_string();
             let mut v = v.trim();
             if v.len() >= 2
@@ -497,7 +543,11 @@ impl Secrets {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        let text: String = self.entries.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
+        let text: String = self
+            .entries
+            .iter()
+            .map(|(k, v)| format!("{k}={v}\n"))
+            .collect();
         paths::write_private(path, &text)?;
         Ok(())
     }
@@ -554,7 +604,11 @@ impl Loaded {
     pub fn load(paths: Paths) -> Result<Self> {
         let config = Config::load(&paths.config())?;
         let secrets = Secrets::load(&paths.secrets())?;
-        Ok(Loaded { paths, config, secrets })
+        Ok(Loaded {
+            paths,
+            config,
+            secrets,
+        })
     }
 
     /// The API key for a model: its own env key from secrets.env or the
@@ -600,7 +654,10 @@ output_cost_per_mtok = 15.0
         assert_eq!(c.max_steps("simple"), 6);
         assert_eq!(c.max_steps("override"), 25);
         assert_eq!(c.thinking_for("gemini/gemini-3.6-flash"), Thinking::Minimal);
-        assert_eq!(c.thinking_for("anthropic/claude-sonnet-5-5"), Thinking::Default);
+        assert_eq!(
+            c.thinking_for("anthropic/claude-sonnet-5-5"),
+            Thinking::Default
+        );
         assert_eq!(c.settings.autonomy, Autonomy::Supervised);
         assert!(c.settings.confirm_auto_escalate);
     }
@@ -612,16 +669,33 @@ output_cost_per_mtok = 15.0
         let c = Config::parse(SAMPLE).unwrap();
         c.save(&path).unwrap();
         assert_eq!(Config::load(&path).unwrap(), c);
-        assert_eq!(Config::load(&dir.path().join("none.toml")).unwrap(), Config::default());
+        assert_eq!(
+            Config::load(&dir.path().join("none.toml")).unwrap(),
+            Config::default()
+        );
     }
 
     #[test]
     fn rejects_bad_values() {
         let bad_steps = SAMPLE.replace("max_steps_simple = 6", "max_steps_simple = 0");
-        assert!(Config::parse(&bad_steps).unwrap_err().contains("max_steps_simple"));
-        let unknown_model = SAMPLE.replace("complex = \"anthropic/claude-sonnet-5-5\"", "complex = \"x/y\"");
-        assert!(Config::parse(&unknown_model).unwrap_err().contains("not a configured model"));
-        let off = SAMPLE.replace("conductor = \"gemini/gemini-3.6-flash\"", "conductor = \"off\"");
+        assert!(
+            Config::parse(&bad_steps)
+                .unwrap_err()
+                .contains("max_steps_simple")
+        );
+        let unknown_model = SAMPLE.replace(
+            "complex = \"anthropic/claude-sonnet-5-5\"",
+            "complex = \"x/y\"",
+        );
+        assert!(
+            Config::parse(&unknown_model)
+                .unwrap_err()
+                .contains("not a configured model")
+        );
+        let off = SAMPLE.replace(
+            "conductor = \"gemini/gemini-3.6-flash\"",
+            "conductor = \"off\"",
+        );
         assert!(Config::parse(&off).unwrap().routing.conductor_off());
         let typo = SAMPLE.replace("[settings]", "[settings]\nmax_step = 3");
         assert!(Config::parse(&typo).is_err());
@@ -669,7 +743,15 @@ autonomy = "auto"
         assert!(validate_env_key("PATH").is_err());
         let secret = vec!["CLAUDE_KEY".to_string()];
         assert!(check_command_env(&["CARGO_HOME".into()], &secret).is_ok());
-        for bad in ["CLAUDE_KEY", "OPENAI_API_KEY", "GH_TOKEN", "OMX_X", "LD_PRELOAD", "1BAD", "A-B"] {
+        for bad in [
+            "CLAUDE_KEY",
+            "OPENAI_API_KEY",
+            "GH_TOKEN",
+            "OMX_X",
+            "LD_PRELOAD",
+            "1BAD",
+            "A-B",
+        ] {
             assert!(check_command_env(&[bad.into()], &secret).is_err(), "{bad}");
         }
     }
@@ -678,7 +760,13 @@ autonomy = "auto"
     fn api_base_and_git_identity() {
         assert!(validate_api_base("https://api.example.com/v1").is_ok());
         assert!(validate_api_base("http://localhost:11434").is_ok());
-        for bad in ["ftp://x", "https://", "https://u:p@h.com", "https://h.com/?a=1", "https://h .com"] {
+        for bad in [
+            "ftp://x",
+            "https://",
+            "https://u:p@h.com",
+            "https://h.com/?a=1",
+            "https://h .com",
+        ] {
             assert!(validate_api_base(bad).is_err(), "{bad}");
         }
         assert!(check_git_identity("", "").is_ok());
@@ -690,7 +778,9 @@ autonomy = "auto"
 
     #[test]
     fn secrets_parse_set_save() {
-        let s = Secrets::parse("# keys\nexport A_API_KEY=\"one\"\nB_KEY=two\n\nB_KEY=three\nC_TOKEN=\n");
+        let s = Secrets::parse(
+            "# keys\nexport A_API_KEY=\"one\"\nB_KEY=two\n\nB_KEY=three\nC_TOKEN=\n",
+        );
         assert_eq!(s.get("A_API_KEY"), Some("one"));
         assert_eq!(s.get("B_KEY"), Some("three"));
         assert_eq!(s.get("C_TOKEN"), None);
@@ -713,8 +803,15 @@ autonomy = "auto"
         let config = Config::parse(SAMPLE).unwrap();
         let mut secrets = Secrets::default();
         secrets.set("ANTHROPIC_API_KEY", "from-file").unwrap();
-        let l = Loaded { paths: Paths::new("/nonexistent"), config, secrets };
-        assert_eq!(l.api_key_for("anthropic/claude-sonnet-5-5").as_deref(), Some("from-file"));
+        let l = Loaded {
+            paths: Paths::new("/nonexistent"),
+            config,
+            secrets,
+        };
+        assert_eq!(
+            l.api_key_for("anthropic/claude-sonnet-5-5").as_deref(),
+            Some("from-file")
+        );
         assert_eq!(l.api_key_for("unknown/model"), None);
     }
 }

@@ -139,9 +139,8 @@ impl Store {
     }
 
     fn migrate(&mut self) -> Result<()> {
-        self.conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)",
-        )?;
+        self.conn
+            .execute_batch("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")?;
         let version = self.schema_version()?;
         if version > MIGRATIONS.len() {
             return Err(crate::Error::Other(format!(
@@ -222,7 +221,14 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         assert_eq!(store.schema_version().unwrap(), MIGRATIONS.len());
         let t = tables(&store);
-        for name in ["meta", "memory", "memory_versions", "sessions", "usage", "tasks"] {
+        for name in [
+            "meta",
+            "memory",
+            "memory_versions",
+            "sessions",
+            "usage",
+            "tasks",
+        ] {
             assert!(t.contains(&name.to_string()), "missing table {name}: {t:?}");
         }
     }
