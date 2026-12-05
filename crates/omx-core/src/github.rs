@@ -603,6 +603,15 @@ mod tests {
         assert!(e.contains("redirect"), "{e}");
     }
 
+    #[test]
+    fn cached_time_reads_back_exactly() {
+        // serde_json parses this one ULP off without its float_roundtrip
+        // feature, which made the cache test fail now and then
+        let at = 1796497029.6811361_f64;
+        let back: f64 = serde_json::from_str(&serde_json::to_string(&at).unwrap()).unwrap();
+        assert_eq!(back.to_bits(), at.to_bits());
+    }
+
     #[tokio::test]
     async fn status_is_cached_for_the_same_token() {
         let store = Store::open_in_memory().unwrap();
