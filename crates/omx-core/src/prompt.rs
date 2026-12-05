@@ -17,6 +17,8 @@ const ABOUT_OMX: &str = concat!(
     "- /router: show the three models. /router conductor|simple|complex [model]: change one (a menu, or the model ",
     "id given, e.g. /router simple openai/gpt-5-mini). /conductor [model|off]: the same for the Conductor. ",
     "/router setup: pick all three again. Changes are saved for every chat.\n",
+    "- ultrathink anywhere in a message: that message goes straight to the Complex model, thinking as hard as ",
+    "it can. The Conductor also picks Complex when the user asks for the strong model.\n",
     "- /simple or /complex [message]: send this chat's messages to that model without routing. ",
     "/model <provider/model>: send every message to one model; /model auto routes again.\n",
     "- /cost: what this chat and project cost. /memory: the memory you see below. /new: a new chat. /help. /exit.\n",

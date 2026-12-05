@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use omx_core::agent::Ctx;
-use omx_core::config::{Config, Routing};
+use omx_core::config::{Config, Routing, Thinking};
 use omx_core::llm::LlmError;
 use omx_core::llm::mock::MockProvider;
 use omx_core::project::Project;
@@ -438,4 +438,81 @@ async fn files_and_memory_tools() {
     let mem =
         omx_core::memory::read(&store, &omx_core::memory::Target::project(&w.project.key)).unwrap();
     assert!(mem.ends_with("- Uses tabs.\n"));
+}
+
+#[tokio::test]
+async fn ultrathink_goes_to_complex_without_the_conductor_and_thinks_hard() {
+    let (w, mut store) = world();
+    let mut cfg = config(CONDUCTOR);
+    cfg.models.entry(COMPLEX.into()).or_default();
+    let p = MockProvider::new();
+    let mut session = Session::new("s1");
+    let mut ui = TestUi::default();
+    p.text(COMPLEX, "Thought hard.");
+    let c = ctx(&w, &p, &cfg);
+    tiers::handle(
+        &c,
+        &mut store,
+        &mut ui,
+        &mut session,
+        "Ultrathink: is this right?",
+    )
+    .await
+    .unwrap();
+    assert_eq!(p.calls_to(CONDUCTOR), 0);
+    let calls = p.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].options.thinking, Some(Thinking::High));
+    assert_eq!(session.tier, Some(Tier::Complex));
+    assert!(
+        ui.notes().iter().any(|n| n.contains(
+            "ultrathink: anthropic/claude-sonnet-4-5 (complex), thinking at the highest level"
+        )),
+        "{:?}",
+        ui.notes()
+    );
+
+    // a chat pinned to Simple stays pinned; only this message goes to Complex
+    let mut pinned = Session::new("s2");
+    tiers::handle(&c, &mut store, &mut ui, &mut pinned, "/simple")
+        .await
+        .unwrap();
+    p.text(COMPLEX, "Hard answer.");
+    tiers::handle(&c, &mut store, &mut ui, &mut pinned, "please ultrathink")
+        .await
+        .unwrap();
+    assert_eq!(p.remaining(COMPLEX), 0);
+    assert_eq!(pinned.tier, Some(Tier::Simple));
+    assert!(pinned.pinned);
+    // the configured level is left alone for other messages
+    assert_eq!(cfg.thinking_for(COMPLEX), Thinking::Default);
+}
+
+#[test]
+fn ultrathink_is_a_word_and_only_known_models_think_harder() {
+    assert!(tiers::wants_ultrathink("ULTRATHINK it's important"));
+    assert!(tiers::wants_ultrathink("ok, ultrathink."));
+    assert!(!tiers::wants_ultrathink("ultrathinking about it"));
+    use omx_core::router::can_think_harder;
+    for m in [
+        "openai/gpt-5.6",
+        "openai/o3",
+        "anthropic/claude-opus-5-5",
+        "anthropic/claude-haiku-4-5",
+        "anthropic/claude-3-7-sonnet-latest",
+        "gemini/gemini-3.1-pro-preview",
+        "gemini/gemini-2.5-flash",
+    ] {
+        assert!(can_think_harder(m), "{m}");
+    }
+    for m in [
+        "openai/gpt-4o",
+        "anthropic/claude-3-5-haiku-latest",
+        "gemini/gemma-3-27b-it",
+        "gemini/gemini-2.0-flash",
+        "deepseek/deepseek-chat",
+        "ollama/qwen3",
+    ] {
+        assert!(!can_think_harder(m), "{m}");
+    }
 }

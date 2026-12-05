@@ -23,7 +23,7 @@ One line, with no Rust needed. It downloads the prebuilt `omx` for your Mac or L
 curl -fsSL https://raw.githubusercontent.com/mehrad/optimux/main/install.sh | sh
 ```
 
-If omx is already installed, the script just starts it. To update, add `-s -- --update` after `sh`. Other options: `--version vX.Y.Z`, `--dir PATH` and `--no-start`.
+It always installs the latest release and says which version it is downloading. Run it again to upgrade: it says when it upgrades omx (`Upgrading omx 0.11.0 -> 0.12.0`), and just starts omx when it is up to date. Options, after `sh -s --`: `--version vX.Y.Z`, `--dir PATH` and `--no-start`.
 
 To build from source instead (needs a recent stable Rust; the repository builds with the version in `rust-toolchain.toml`):
 
@@ -65,6 +65,7 @@ Commands inside the chat:
 | Command | What it does |
 |---|---|
 | `/simple [msg]`, `/complex [msg]` | Pin this chat to the cheap or the strong model |
+| `ultrathink` in a message | Send that message to the Complex model, thinking as hard as it can |
 | `/model <id>`, `/model auto` | Send every message to one model, or go back to routing |
 | `/router` | Show the Conductor, Simple and Complex models |
 | `/router conductor\|simple\|complex [model]` | Change one of them, from a menu or by id (saved for every chat; signs in to a new provider) |
