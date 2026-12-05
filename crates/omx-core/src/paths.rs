@@ -87,6 +87,25 @@ pub fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
+/// `~` or `~/x` → the home folder; anything else unchanged.
+pub fn expand_tilde(path: &str) -> PathBuf {
+    match path.strip_prefix('~') {
+        Some("") => dirs::home_dir().unwrap_or_default(),
+        Some(rest) if rest.starts_with('/') => {
+            dirs::home_dir().unwrap_or_default().join(&rest[1..])
+        }
+        _ => PathBuf::from(path),
+    }
+}
+
+/// Optimux's home: `$OPTIMUX_HOME` or `~/.optimux` (read by `omx import` only).
+pub fn optimux_home() -> PathBuf {
+    match std::env::var("OPTIMUX_HOME") {
+        Ok(h) if !h.is_empty() => expand_tilde(&h),
+        _ => dirs::home_dir().unwrap_or_default().join(".optimux"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

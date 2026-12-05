@@ -2,13 +2,12 @@
 //! project of the current folder.
 
 use anyhow::{Context, Result};
-use omx_core::config::Loaded;
+use omx_core::config::{Config, Loaded};
 use omx_core::paths::Paths;
 use omx_core::project::Project;
 use omx_core::store::Store;
 
 pub struct App {
-    #[allow(dead_code)] // read by the chat (step 7)
     pub loaded: Loaded,
     pub store: Store,
     pub project: Project,
@@ -26,6 +25,14 @@ impl App {
             store,
             project: Project::detect(&cwd),
         })
+    }
+}
+
+impl App {
+    /// The config with the project's `.omx/config.toml` applied, and what
+    /// it tried to set that a project may not.
+    pub fn effective_config(&self) -> Result<(Config, Vec<String>)> {
+        Ok(self.loaded.config.with_project(&self.project.root)?)
     }
 }
 
