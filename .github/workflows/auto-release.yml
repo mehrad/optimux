@@ -1,0 +1,86 @@
+# Releases omx when a pull request is merged into main. The commit types
+# since the last tag (see scripts/next-version.sh) decide the version:
+#   [ FEAT ]                         -> 0.13.0 -> 0.14.0
+#   [ FIX ], [ PATCHSEC ], [ PERF ]  -> 0.13.0 -> 0.13.1
+#   anything else                    -> no release
+# On a merge it sets the version in Cargo.toml, commits that to main, tags
+# it and builds the release (release.yml). On a pull request it only says,
+# in the run's summary, which version merging would release.
+name: Auto release
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# one release at a time; a queued run picks up everything merged before it
+concurrency:
+  group: auto-release-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          # on a merge, the newest main (with any release commit before this run)
+          ref: ${{ github.event_name == 'push' && 'main' || '' }}
+      - name: Work out the next version
+        id: next
+        run: |
+          last=$(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD)
+          git log "$last"..HEAD --no-merges --format=%s > "$RUNNER_TEMP/subjects"
+          next=$(sh scripts/next-version.sh "$last" < "$RUNNER_TEMP/subjects")
+          echo "last=$last" >> "$GITHUB_OUTPUT"
+          echo "next=$next" >> "$GITHUB_OUTPUT"
+          {
+            if [ -n "$next" ]; then
+              echo "### Merging releases omx $next (after $last)"
+            else
+              echo "### No release: no FEAT, FIX, PATCHSEC or PERF commit since $last"
+            fi
+            echo
+            sed 's/^/- /' "$RUNNER_TEMP/subjects"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Set the version, commit and tag
+        id: release
+        if: github.event_name == 'push' && steps.next.outputs.next != ''
+        env:
+          NEXT: ${{ steps.next.outputs.next }}
+        run: |
+          # the workspace version is the first `version =` in Cargo.toml
+          awk -v v="$NEXT" '!done && /^version = / { print "version = \"" v "\""; done = 1; next } { print }' \
+            Cargo.toml > "$RUNNER_TEMP/Cargo.toml"
+          mv "$RUNNER_TEMP/Cargo.toml" Cargo.toml
+          awk -v v="$NEXT" '
+            prev ~ /^name = "omx(-core)?"$/ && /^version = / { print "version = \"" v "\""; prev = $0; next }
+            { print; prev = $0 }' Cargo.lock > "$RUNNER_TEMP/Cargo.lock"
+          mv "$RUNNER_TEMP/Cargo.lock" Cargo.lock
+          git diff --stat
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git diff --quiet; then
+            git commit -am "[ CHORE ] Release: Set the omx version to $NEXT" \
+              -m "Set by the Auto release workflow from the commits since ${{ steps.next.outputs.last }}."
+          fi
+          git tag "v$NEXT"
+          git push origin HEAD:main "v$NEXT"
+          echo "tag=v$NEXT" >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: version
+    if: needs.version.outputs.tag != ''
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.version.outputs.tag }}
