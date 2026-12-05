@@ -1338,6 +1338,7 @@ dependencies = [
  "dirs",
  "futures",
  "genai",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",

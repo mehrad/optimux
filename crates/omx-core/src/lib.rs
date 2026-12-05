@@ -10,6 +10,9 @@ pub mod error;
 pub mod llm;
 pub mod paths;
 pub mod pricing;
+pub mod providers;
+pub mod router;
+pub mod security;
 pub mod store;
 pub mod usage;
 
