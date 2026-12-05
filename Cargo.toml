@@ -1,0 +1,11 @@
+[workspace]
+resolver = "3"
+members = ["crates/omx-core", "crates/omx"]
+# tui/ is the existing Optimux client, built on its own with its own Cargo.lock.
+exclude = ["tui"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+repository = "https://github.com/optiware-ai/optimux"
