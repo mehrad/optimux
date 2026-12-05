@@ -83,6 +83,11 @@ impl Colors {
         }
     }
 
+    /// The code that sets the text color to `rgb` ("" without color).
+    pub fn fg(self, rgb: (u8, u8, u8)) -> String {
+        self.code(true, rgb)
+    }
+
     /// `s` in bold color `rgb`.
     pub fn paint(self, rgb: (u8, u8, u8), s: &str) -> String {
         match self {

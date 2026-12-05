@@ -4,6 +4,7 @@
 mod app;
 mod banner;
 mod chat;
+mod editor;
 mod github_cmd;
 mod init_cmd;
 mod memory_cmd;

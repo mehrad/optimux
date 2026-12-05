@@ -63,7 +63,9 @@ pub fn reference_cost(config: &Config, role: &str, usage: &Usage, ref_model: &st
         return None;
     }
     if REF_ZERO_ROLES.contains(&role) {
-        return Some(0.0);
+        // routing overhead counts only when the reference has a price too,
+        // or savings would compare it with nothing
+        return pricing::prices_for(config, ref_model).1.map(|_| 0.0);
     }
     pricing::cost_for(config, ref_model, usage)
 }
@@ -359,6 +361,11 @@ pub fn savings(config: &Config, entries: &[Entry]) -> Savings {
                 true,
             ),
         };
+        // rows stored before the reference needed a price
+        let reference = reference.filter(|_| {
+            !REF_ZERO_ROLES.contains(&e.role.as_str())
+                || pricing::prices_for(config, ref_model).1.is_some()
+        });
         let (Some(cost), Some(reference)) = (e.cost, reference) else {
             s.not_measured_calls += 1;
             continue;
@@ -485,6 +492,22 @@ mod tests {
         approx(s.by_role["conductor"].saved(), -0.00104);
         approx(s.by_project["beta"].saved(), 0.0342 - 0.00104);
         assert_eq!(s.reference_models["strong"], 4);
+    }
+
+    #[test]
+    fn an_unpriced_reference_measures_nothing_not_the_conductor_alone() {
+        let store = Store::open_in_memory().unwrap();
+        let mut c = priced();
+        c.routing.complex = "unpriced-strong".into();
+        let cond = record(&store, &c, &call("conductor", "cheap", "")).unwrap();
+        assert_eq!(cond.ref_cost, None);
+        record(&store, &c, &call("simple", "cheap", "")).unwrap();
+        // a row from before this fix: the conductor's reference stored as 0
+        let mut old = entry_for(&c, &call("conductor", "cheap", ""));
+        old.ref_cost = Some(0.0);
+        insert(&store, &old).unwrap();
+        let s = savings(&c, &read_entries(&store, None, 0.0).unwrap());
+        assert_eq!((s.total.calls, s.not_measured_calls), (0, 3));
     }
 
     #[test]
