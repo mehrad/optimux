@@ -7,6 +7,7 @@
 //! says which Python file it came from.
 
 pub mod agent;
+pub mod background;
 pub mod config;
 pub mod error;
 pub mod github;

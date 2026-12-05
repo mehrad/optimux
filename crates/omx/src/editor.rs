@@ -4,6 +4,10 @@
 //!
 //! The editing itself ([`State`]) is plain data, tested without a terminal;
 //! [`read`] draws it and feeds it keys in raw mode.
+//!
+//! While it waits for keys it keeps the chat alive through [`Live`]: the
+//! background agents' panel above the input, their questions (the input
+//! row becomes the answer row), and reports printed above the frame.
 
 use std::io::Write;
 use std::time::{Duration, Instant};
@@ -35,6 +39,42 @@ pub enum Tint {
     Rust,
     Yellow,
     Red,
+    Green,
+}
+
+/// A question from a background agent: lines shown above the input, which
+/// takes the answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Prompt {
+    /// Tells one question from the next (a hidden one stays hidden).
+    pub key: u64,
+    pub lines: Vec<(String, Tint)>,
+    pub placeholder: String,
+}
+
+/// What goes on around the input while it waits for keys.
+pub trait Live {
+    /// Called a few times a second; true when anything changed.
+    fn tick(&mut self) -> bool;
+    /// Lines to print above the frame (once).
+    fn take_output(&mut self) -> Vec<(String, Tint)>;
+    /// Rows above the input; `frame` counts ticks, for spinners.
+    fn panel(&self, frame: u64) -> Vec<(String, Tint)>;
+    fn prompt(&self) -> Option<Prompt>;
+    /// Whether `text` answers [`Live::prompt`] (else it is a message).
+    fn is_answer(&self, text: &str) -> bool;
+    /// The user's answer to [`Live::prompt`].
+    fn answer(&mut self, text: &str);
+    fn status(&mut self) -> Status;
+}
+
+/// What is drawn around the input in one frame.
+#[derive(Default)]
+pub struct View {
+    pub status: Status,
+    pub panel: Vec<(String, Tint)>,
+    /// The question the input answers now.
+    pub prompt: Option<Prompt>,
 }
 
 /// The status bar: pieces drawn in order, separated by dots. When the
@@ -53,6 +93,8 @@ enum Action {
     Redraw,
     Submit(String),
     Exit,
+    /// Esc on a question: put it aside for now.
+    Hide,
 }
 
 pub const TEAL: (u8, u8, u8) = (32, 178, 160);
@@ -69,6 +111,12 @@ const RAINBOW: [(u8, u8, u8); 7] = [
 ];
 /// A second Ctrl-C within this leaves.
 const CTRL_C_AGAIN: Duration = Duration::from_secs(3);
+/// How often the background is looked at while waiting for keys.
+const TICK: Duration = Duration::from_millis(100);
+/// A question waits this long after the last key before it takes the input.
+const QUIET: Duration = Duration::from_millis(800);
+/// Redraws for spinners and clocks, in ticks.
+const SPIN_EVERY: u64 = 4;
 
 pub struct State<'a> {
     commands: &'a [Command],
@@ -83,6 +131,8 @@ pub struct State<'a> {
     hist: Option<usize>,
     draft: Vec<char>,
     ctrl_c: Option<Instant>,
+    /// The input answers a question; what was typed before waits here.
+    answering: Option<(Vec<char>, usize)>,
 }
 
 impl<'a> State<'a> {
@@ -97,6 +147,7 @@ impl<'a> State<'a> {
             hist: None,
             draft: Vec::new(),
             ctrl_c: None,
+            answering: None,
         }
     }
 
@@ -104,10 +155,34 @@ impl<'a> State<'a> {
         self.buf.iter().collect()
     }
 
+    /// The input becomes an answer row; the message typed so far is kept.
+    fn begin_answer(&mut self) {
+        if self.answering.is_none() {
+            let buf = std::mem::take(&mut self.buf);
+            self.answering = Some((buf, self.cur));
+            self.cur = 0;
+            self.ctrl_c = None;
+        }
+    }
+
+    /// Back to the message.
+    fn end_answer(&mut self) {
+        if let Some((buf, cur)) = self.answering.take() {
+            self.buf = buf;
+            self.cur = cur;
+            self.sel = 0;
+            self.menu_closed = false;
+        }
+    }
+
     /// The commands the text so far could be: names that start with it,
     /// then names and descriptions that contain it.
     fn matches(&self) -> Vec<&'a Command> {
-        if self.menu_closed || self.buf.first() != Some(&'/') || self.buf.contains(&'\n') {
+        if self.menu_closed
+            || self.answering.is_some()
+            || self.buf.first() != Some(&'/')
+            || self.buf.contains(&'\n')
+        {
             return Vec::new();
         }
         let typed = self.text().to_lowercase();
@@ -223,6 +298,18 @@ impl<'a> State<'a> {
         let menu = self.matches();
         if !(ctrl && key.code == KeyCode::Char('c')) {
             self.ctrl_c = None;
+        }
+        if self.answering.is_some() {
+            match key.code {
+                KeyCode::Enter if !(alt || shift) => return Action::Submit(self.text()),
+                KeyCode::Esc => return Action::Hide,
+                KeyCode::Char('d') if ctrl => return Action::Nothing,
+                KeyCode::Char('j') if ctrl => return Action::Nothing,
+                KeyCode::Enter | KeyCode::Up | KeyCode::Down | KeyCode::Tab => {
+                    return Action::Nothing;
+                }
+                _ => {}
+            }
         }
         match key.code {
             KeyCode::Char(c) if ctrl => match c.to_ascii_lowercase() {
@@ -356,18 +443,36 @@ impl<'a> State<'a> {
     }
 
     /// The lines to draw and where the cursor goes in them.
-    fn frame(&self, width: usize, status: &Status, colors: Colors) -> (Vec<String>, usize, usize) {
+    fn frame(&self, width: usize, view: &View, colors: Colors) -> (Vec<String>, usize, usize) {
         let max = width.saturating_sub(1).max(4);
         let p = Painter(colors);
         let rule = p.tint(Tint::Dim, &"─".repeat(max));
-        let mut lines = vec![rule.clone()];
+        let mut lines = Vec::new();
+        for (text, tint) in &view.panel {
+            lines.push(p.tint(*tint, &fit(text, max)));
+        }
+        let asking = view.prompt.as_ref().filter(|_| self.answering.is_some());
+        if let Some(q) = asking {
+            if !view.panel.is_empty() {
+                lines.push(String::new());
+            }
+            for (text, tint) in &q.lines {
+                for l in text.lines() {
+                    lines.push(p.tint(*tint, &fit(l, max)));
+                }
+            }
+        }
+        let top = lines.len();
+        lines.push(rule.clone());
         let (rows, (crow, ccol)) = self.rows(width);
         let tints = self.tints();
         for (r, row) in rows.iter().enumerate() {
-            let mut line = if r == 0 {
-                p.rgb(TEAL, true, "> ")
-            } else {
+            let mut line = if r > 0 {
                 "  ".to_string()
+            } else if asking.is_some() {
+                p.tint(Tint::Yellow, "? ")
+            } else {
+                p.rgb(TEAL, true, "> ")
             };
             for &i in row {
                 let ch = self.buf[i].to_string();
@@ -377,7 +482,8 @@ impl<'a> State<'a> {
                 }
             }
             if self.buf.is_empty() {
-                line.push_str(&p.tint(Tint::Dim, &fit(PLACEHOLDER, max - 2)));
+                let hint = asking.map_or(PLACEHOLDER, |q| q.placeholder.as_str());
+                line.push_str(&p.tint(Tint::Dim, &fit(hint, max - 2)));
             }
             lines.push(line);
         }
@@ -404,10 +510,17 @@ impl<'a> State<'a> {
             }
         } else if self.ctrl_c.is_some() {
             lines.push(p.tint(Tint::Dim, "  Press Ctrl-C again to leave"));
+        } else if asking.is_some() {
+            lines.push(p.tint(Tint::Dim, "  Enter answers · Esc puts it aside"));
+        } else if view.prompt.is_some() {
+            lines.push(p.tint(
+                Tint::Yellow,
+                "  An agent is waiting for you · Enter on an empty line to answer",
+            ));
         } else {
-            lines.push(status_line(status, max, &p));
+            lines.push(status_line(&view.status, max, &p));
         }
-        (lines, 1 + crow, ccol)
+        (lines, top + 1 + crow, ccol)
     }
 }
 
@@ -494,6 +607,7 @@ impl Painter {
             Tint::Rust => self.rgb(RUST, false, s),
             Tint::Yellow => format!("\x1b[33m{s}\x1b[0m"),
             Tint::Red => format!("\x1b[31m{s}\x1b[0m"),
+            Tint::Green => format!("\x1b[32m{s}\x1b[0m"),
         }
     }
 }
@@ -521,12 +635,22 @@ impl Drop for Raw {
 fn draw(
     out: &mut impl Write,
     state: &State,
-    status: &Status,
+    view: &View,
     colors: Colors,
     drawn: &mut usize,
 ) -> std::io::Result<()> {
-    let width = terminal::size().map(|(w, _)| w as usize).unwrap_or(80);
-    let (lines, row, col) = state.frame(width.max(20), status, colors);
+    let (w, h) = terminal::size()
+        .map(|(w, h)| (w as usize, h as usize))
+        .unwrap_or((80, 24));
+    let (mut lines, mut row, col) = state.frame(w.max(20), view, colors);
+    // taller than the terminal: drop rows from the top (the panel, the
+    // start of a diff), or the next frame can't find its start
+    let room = h.max(6) - 1;
+    if lines.len() > room {
+        let cut = (lines.len() - room).min(row);
+        lines.drain(..cut);
+        row -= cut;
+    }
     erase(out, *drawn)?;
     for (i, l) in lines.iter().enumerate() {
         if i > 0 {
@@ -552,21 +676,159 @@ fn erase(out: &mut impl Write, drawn: usize) -> std::io::Result<()> {
     queue!(out, terminal::Clear(ClearType::FromCursorDown))
 }
 
+/// Print `lines` where the frame was; the caller draws it again under them.
+fn print_above(
+    out: &mut impl Write,
+    lines: &[(String, Tint)],
+    colors: Colors,
+    drawn: usize,
+) -> std::io::Result<()> {
+    erase(out, drawn)?;
+    let p = Painter(colors);
+    for (text, tint) in lines {
+        for l in text.lines() {
+            write!(out, "{}\r\n", p.tint(*tint, l))?;
+        }
+        if text.is_empty() {
+            write!(out, "\r\n")?;
+        }
+    }
+    Ok(())
+}
+
 /// Read one message (or /command). The input area is replaced by the
-/// message once it is sent. Errors before drawing anything when the
+/// message once it is sent. Meanwhile `live` is looked at a few times a
+/// second: its output is printed above the frame, and its questions are
+/// answered in the input. Errors before drawing anything when the
 /// terminal's input can't be read this way, so the caller can fall back.
-pub fn read(state: &mut State, status: &Status) -> std::io::Result<Input> {
+pub fn read(state: &mut State, live: &mut dyn Live) -> std::io::Result<Input> {
     let colors = Colors::detect();
     let mut out = std::io::stdout();
-    // starts the input reader: fails here, not halfway through a frame
-    event::poll(Duration::ZERO)?;
+    // starts the input reader: fails here, not halfway through a frame;
+    // keys already waiting were typed ahead
+    let typed_ahead = event::poll(Duration::ZERO)?;
     let _raw = Raw::on()?;
+    let mut last_key = if typed_ahead {
+        Some(Instant::now())
+    } else {
+        None
+    };
     let mut drawn = 0;
-    draw(&mut out, state, status, colors, &mut drawn)?;
+    let mut ticks: u64 = 0;
+    // the question put aside with Esc
+    let mut hidden: Option<u64> = None;
+    live.tick();
+    let mut view = View::default();
+    let refresh = |state: &mut State,
+                   live: &mut dyn Live,
+                   view: &mut View,
+                   ticks: u64,
+                   hidden: &Option<u64>,
+                   last_key: Option<Instant>| {
+        let prompt = live.prompt();
+        let quiet = last_key.is_none_or(|t| t.elapsed() >= QUIET);
+        match &prompt {
+            // a question takes the input only when nothing is being typed,
+            // so a message under way never turns into an answer
+            Some(q)
+                if Some(q.key) != *hidden
+                    && (state.answering.is_some() || (state.buf.is_empty() && quiet)) =>
+            {
+                state.begin_answer()
+            }
+            Some(_) if state.answering.is_none() => {}
+            _ => state.end_answer(),
+        }
+        *view = View {
+            status: live.status(),
+            panel: live.panel(ticks),
+            prompt,
+        };
+    };
+    let lines = live.take_output();
+    if !lines.is_empty() {
+        print_above(&mut out, &lines, colors, drawn)?;
+    }
+    refresh(state, live, &mut view, ticks, &hidden, last_key);
+    draw(&mut out, state, &view, colors, &mut drawn)?;
     loop {
-        match state.apply(event::read()?) {
+        if !event::poll(TICK)? {
+            ticks += 1;
+            let changed = live.tick();
+            let lines = live.take_output();
+            if !lines.is_empty() {
+                print_above(&mut out, &lines, colors, drawn)?;
+                drawn = 0;
+            }
+            let spin = !view.panel.is_empty() && ticks.is_multiple_of(SPIN_EVERY);
+            // a question that waited for the typing to stop
+            let waiting = state.answering.is_none()
+                && state.buf.is_empty()
+                && view.prompt.as_ref().is_some_and(|q| Some(q.key) != hidden)
+                && last_key.is_some_and(|t| t.elapsed() < QUIET * 2);
+            if changed || spin || waiting || !lines.is_empty() {
+                refresh(state, live, &mut view, ticks, &hidden, last_key);
+                draw(&mut out, state, &view, colors, &mut drawn)?;
+            }
+            continue;
+        }
+        let ev = event::read()?;
+        if matches!(ev, Event::Key(_) | Event::Paste(_)) {
+            last_key = Some(Instant::now());
+        }
+        // Enter on an empty line brings a hidden question back
+        if let Event::Key(k) = &ev
+            && k.code == KeyCode::Enter
+            && k.modifiers.is_empty()
+            && state.answering.is_none()
+            && state.buf.is_empty()
+            && hidden.is_some()
+        {
+            hidden = None;
+            refresh(state, live, &mut view, ticks, &hidden, last_key);
+            draw(&mut out, state, &view, colors, &mut drawn)?;
+            continue;
+        }
+        match state.apply(ev) {
             Action::Nothing => {}
-            Action::Redraw => draw(&mut out, state, status, colors, &mut drawn)?,
+            Action::Redraw => {
+                // the line was emptied: a waiting question may take it now
+                if view.prompt.is_some() && state.answering.is_none() && state.buf.is_empty() {
+                    last_key = None;
+                    refresh(state, live, &mut view, ticks, &hidden, last_key);
+                }
+                draw(&mut out, state, &view, colors, &mut drawn)?
+            }
+            Action::Hide => {
+                hidden = view.prompt.as_ref().map(|q| q.key);
+                refresh(state, live, &mut view, ticks, &hidden, last_key);
+                draw(&mut out, state, &view, colors, &mut drawn)?;
+            }
+            // anything that isn't an answer (a message typed just as the
+            // question came, a /command) is sent as usual; the question waits
+            Action::Submit(text) if state.answering.is_some() && !live.is_answer(&text) => {
+                state.buf.clear();
+                state.end_answer();
+                erase(&mut out, drawn)?;
+                write!(
+                    out,
+                    "{}\r\n",
+                    Painter(colors).rgb(TEAL, true, &format!("> {text}"))
+                )?;
+                out.flush()?;
+                return Ok(Input::Line(text));
+            }
+            Action::Submit(text) if state.answering.is_some() => {
+                live.answer(&text);
+                state.buf.clear();
+                state.cur = 0;
+                state.end_answer();
+                let lines = live.take_output();
+                print_above(&mut out, &lines, colors, drawn)?;
+                drawn = 0;
+                refresh(state, live, &mut view, ticks, &hidden, last_key);
+                draw(&mut out, state, &view, colors, &mut drawn)?;
+            }
             Action::Submit(text) => {
                 erase(&mut out, drawn)?;
                 let p = Painter(colors);
@@ -764,12 +1026,15 @@ mod tests {
     #[test]
     fn frames_have_rules_a_status_bar_and_a_rainbow_ultrathink() {
         let mut s = State::new(CMDS, &[]);
-        let status: Status = vec![
-            ("supervised".into(), Tint::Teal, 0),
-            ("a long piece that goes first".into(), Tint::Dim, 2),
-            ("auto".into(), Tint::Plain, 0),
-            ("$0.0030".into(), Tint::Dim, 1),
-        ];
+        let status = View {
+            status: vec![
+                ("supervised".into(), Tint::Teal, 0),
+                ("a long piece that goes first".into(), Tint::Dim, 2),
+                ("auto".into(), Tint::Plain, 0),
+                ("$0.0030".into(), Tint::Dim, 1),
+            ],
+            ..Default::default()
+        };
         let (lines, row, col) = s.frame(40, &status, Colors::None);
         assert_eq!(lines.len(), 4);
         assert!(lines[0].starts_with('─'));
@@ -802,5 +1067,53 @@ mod tests {
         assert_eq!(lines.len(), 3 + CMDS.len());
         assert!(lines[3].starts_with("❯ /help "), "{}", lines[3]);
         assert!(lines[5].contains("/router simple [model]"), "{}", lines[5]);
+    }
+
+    #[test]
+    fn agents_show_above_the_input_and_a_question_takes_it() {
+        let mut s = State::new(CMDS, &[]);
+        typed(&mut s, "half a message");
+        let q = Prompt {
+            key: 1,
+            lines: vec![
+                ("#2 complex wants to run: cargo test".into(), Tint::Bold),
+                ("why".into(), Tint::Dim),
+            ],
+            placeholder: "y to allow · n to refuse".into(),
+        };
+        let mut view = View {
+            status: vec![("supervised".into(), Tint::Teal, 0)],
+            panel: vec![("◐ #2 complex · fix it · 3s".into(), Tint::Rust)],
+            prompt: None,
+        };
+        let (lines, row, _) = s.frame(60, &view, Colors::None);
+        assert_eq!(lines[0], "◐ #2 complex · fix it · 3s");
+        assert!(lines[1].starts_with('─'));
+        assert_eq!(lines[2], "> half a message");
+        assert_eq!(row, 2);
+        assert_eq!(lines[4], "  supervised");
+
+        // a question: the message waits, the input answers
+        view.prompt = Some(q);
+        s.begin_answer();
+        let (lines, row, col) = s.frame(60, &view, Colors::None);
+        assert_eq!(lines[2], "#2 complex wants to run: cargo test");
+        assert_eq!(lines[5], "? y to allow · n to refuse");
+        assert_eq!((row, col), (5, 2));
+        assert_eq!(lines[7], "  Enter answers · Esc puts it aside");
+        typed(&mut s, "/");
+        assert!(names(&s).is_empty(), "no menu while answering");
+        s.apply(key(KeyCode::Backspace));
+        assert_eq!(s.apply(key(KeyCode::Enter)), Action::Submit(String::new()));
+        assert_eq!(s.apply(key(KeyCode::Esc)), Action::Hide);
+        s.end_answer();
+        assert_eq!(s.text(), "half a message");
+        // put aside: the bar says someone waits
+        let (lines, ..) = s.frame(80, &view, Colors::None);
+        assert!(lines[2].starts_with("> half"));
+        assert!(
+            lines[4].contains("An agent is waiting for you"),
+            "{lines:?}"
+        );
     }
 }

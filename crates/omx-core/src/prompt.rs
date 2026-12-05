@@ -22,6 +22,11 @@ const ABOUT_OMX: &str = concat!(
     "- /simple or /complex [message]: send this chat's messages to that model without routing. ",
     "/model <provider/model>: send every message to one model; /model auto routes again.\n",
     "- /cost: what this chat and project cost. /memory: the memory you see below. /new: a new chat. /help. /exit.\n",
+    "- Agents: at a terminal, a task (anything the Conductor rates simple or complex) runs as a background ",
+    "agent of that tier while the chat stays open; conversation is answered in the chat. Running agents show ",
+    "above the input and ask for approvals there. /agents lists them, /agent <n> shows one's full log and ",
+    "report, /stop <n|all> stops them. Each tier's agent can be changed in ~/.omx/config.toml under ",
+    "[agents.simple] and [agents.complex]: instructions, max_steps, tools, plan_first.\n",
     "Commands in a shell: omx init (the guided setup again), omx usage [--project] (costs and savings), ",
     "omx memory (view, edit or undo memory), omx github status|login|logout, omx import (copy an Optimux setup). ",
     "Settings are in ~/.omx/config.toml and keys in ~/.omx/secrets.env; a project can pick its own models in ",
@@ -30,7 +35,9 @@ const ABOUT_OMX: &str = concat!(
 
 /// `router` describes the current router and the model answering, e.g.
 /// "Conductor: x/a. Simple: x/b. Complex: x/c. This reply: x/b (simple).".
-pub fn executor_prompt(memory: &str, workdir: &str, router: &str) -> String {
+/// `work` says how this model works (its tier's agent setup, the agents in
+/// the background); it comes after the static part so that stays cached.
+pub fn executor_prompt(memory: &str, workdir: &str, router: &str, work: &str) -> String {
     let mut p = String::from(concat!(
         "You are omx, an expert coding assistant with terminal access.\n\n",
         "Tools:\n",
@@ -76,6 +83,11 @@ pub fn executor_prompt(memory: &str, workdir: &str, router: &str) -> String {
         p.push_str(router);
         p.push('\n');
     }
+    if !work.trim().is_empty() {
+        p.push('\n');
+        p.push_str(work.trim_end());
+        p.push('\n');
+    }
     p.push_str("\nCURRENT MEMORY & CONTEXT:\n");
     p.push_str(memory);
     p
@@ -85,11 +97,17 @@ pub fn executor_prompt(memory: &str, workdir: &str, router: &str) -> String {
 mod tests {
     #[test]
     fn memory_comes_last() {
-        let p = super::executor_prompt("## Personal\nlikes tea", "/w/proj", "Conductor: a/b.");
+        let p = super::executor_prompt(
+            "## Personal\nlikes tea",
+            "/w/proj",
+            "Conductor: a/b.",
+            "How you work: briefly.",
+        );
         assert!(p.starts_with("You are omx"));
         assert!(p.contains("Commands run in the project: /w/proj."));
         assert!(p.contains("/router conductor|simple|complex"));
-        assert!(p.contains("Now: Conductor: a/b.\n"));
+        assert!(p.contains("[agents.simple]"));
+        assert!(p.contains("Now: Conductor: a/b.\n\nHow you work: briefly.\n"));
         assert!(p.ends_with("CURRENT MEMORY & CONTEXT:\n## Personal\nlikes tea"));
     }
 }

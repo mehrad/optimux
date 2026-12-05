@@ -63,6 +63,9 @@ pub struct RouteDecision {
     pub ms: u64,
     /// Why the request starts on Simple without the Conductor's word ("" when it answered).
     pub note: String,
+    /// The Conductor called it conversation: answer in the chat, no agent.
+    /// (Its tier is Simple.)
+    pub chat: bool,
 }
 
 /// The Conductor's system prompt, verbatim from Optimux (no skills, no plan mode).
@@ -70,12 +73,15 @@ pub const ROUTER_PROMPT: &str = concat!(
     "You are the router for Optimux, a coding assistant. Classify the user's request by difficulty.\n",
     "Both tiers can run terminal commands and edit files, so classify by how hard the task is, ",
     "not by whether it needs tools.\n\n",
-    "simple: greetings and small talk; questions and explanations; a single command or file lookup ",
+    "chat: greetings and small talk; questions about this conversation, about the agents working in the ",
+    "background (e.g. 'how is it going?') or about omx itself; general questions that need nothing from the ",
+    "project's files.\n",
+    "simple: questions and explanations about the project; a single command or file lookup ",
     "(e.g. 'list the files', 'what does executor.py do?'); a small edit to one file; saving a preference.\n",
     "complex: multi-step tasks; changes across several files; refactoring; architecture or design work; ",
     "debugging that needs investigation; writing a feature with tests; and any request where the user asks ",
     "for the complex or strong model, or for deeper or harder thinking.\n\n",
-    r#"Reply with only JSON: {"complexity": "simple"} or {"complexity": "complex"}."#,
+    r#"Reply with only JSON: {"complexity": "chat"}, {"complexity": "simple"} or {"complexity": "complex"}."#,
 );
 
 pub fn conductor_messages(prompt: &str) -> Vec<Message> {
@@ -96,6 +102,11 @@ fn strip_markdown(content: &str) -> &str {
 /// `complex` or `simple` from the Conductor's answer; None when it isn't JSON.
 /// Anything other than "complex" (including the retired "tool" class) is simple.
 pub fn parse_complexity(content: &str) -> Option<Tier> {
+    parse_route(content).map(|(t, _)| t)
+}
+
+/// The tier, and whether it is conversation ("chat", on the simple tier).
+pub fn parse_route(content: &str) -> Option<(Tier, bool)> {
     let mut clean = strip_markdown(content);
     if let (Some(start), Some(end)) = (clean.find('{'), clean.rfind('}'))
         && start < end
@@ -103,8 +114,11 @@ pub fn parse_complexity(content: &str) -> Option<Tier> {
         clean = &clean[start..=end];
     }
     let data: serde_json::Value = serde_json::from_str(clean).ok()?;
-    let complex = data.get("complexity").and_then(|v| v.as_str()) == Some("complex");
-    Some(if complex { Tier::Complex } else { Tier::Simple })
+    Some(match data.get("complexity").and_then(|v| v.as_str()) {
+        Some("complex") => (Tier::Complex, false),
+        Some("chat") => (Tier::Simple, true),
+        _ => (Tier::Simple, false),
+    })
 }
 
 fn bare_name(model: &str) -> String {
@@ -204,6 +218,7 @@ pub async fn route(
         usage: None,
         ms: 0,
         note,
+        chat: false,
     };
     if model == CONDUCTOR_OFF {
         return Ok(skip(String::new()));
@@ -236,10 +251,10 @@ pub async fn route(
     let ms = started.elapsed().as_millis() as u64;
     Ok(match result {
         Ok(c) => {
-            let (tier, note) = match parse_complexity(&c.text) {
-                Some(t) => (t, String::new()),
+            let ((tier, chat), note) = match parse_route(&c.text) {
+                Some(r) => (r, String::new()),
                 None => (
-                    Tier::Simple,
+                    (Tier::Simple, false),
                     "its answer wasn't the JSON it was asked for".to_string(),
                 ),
             };
@@ -249,6 +264,7 @@ pub async fn route(
                 usage: c.usage,
                 ms,
                 note,
+                chat,
             }
         }
         Err(e) => RouteDecision {
@@ -257,6 +273,7 @@ pub async fn route(
             usage: None,
             ms,
             note: failure_note(cooldowns, model, &e),
+            chat: false,
         },
     })
 }
@@ -319,6 +336,18 @@ mod tests {
         ] {
             assert_eq!(parse_complexity(content), expected, "{content:?}");
         }
+        assert_eq!(
+            parse_route(r#"{"complexity": "chat"}"#),
+            Some((Tier::Simple, true))
+        );
+        assert_eq!(
+            parse_route(r#"{"complexity": "complex"}"#),
+            Some((Tier::Complex, false))
+        );
+        assert_eq!(
+            parse_route(r#"{"complexity": "tool"}"#),
+            Some((Tier::Simple, false))
+        );
     }
 
     #[tokio::test]

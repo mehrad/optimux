@@ -1,6 +1,7 @@
 //! `omx`: a terminal coding agent that routes each request to a cheap or a
 //! strong model. No server: everything runs in this process.
 
+mod agents;
 mod app;
 mod banner;
 mod chat;

@@ -1,0 +1,857 @@
+//! The chat's background agents: what each is doing, the questions they
+//! wait on, and their reports. Plain data fed by the agents' channel, so it
+//! is tested without a terminal; the editor draws [`Hub::panel`] and
+//! [`Hub::prompt`], and prints what [`Hub::take_output`] gives.
+
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+use omx_core::background::{
+    self, AgentEnv, AgentId, AgentMsg, AgentTx, OwnedAsk, Question, Reply, Report,
+};
+use omx_core::tiers::{Begun, Session};
+use omx_core::tools::{Answer, Event, LimitChoice};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+
+use crate::editor::{Prompt, Tint};
+
+/// Lines of a diff shown in an approval; the rest is in /agent <n>.
+const DIFF_LINES: usize = 12;
+/// Rows of the panel; more agents are summed up in one row.
+const PANEL_ROWS: usize = 5;
+/// Characters of a report kept in the models' instructions.
+const REPORT_CHARS: usize = 1500;
+/// Lines of a command's output kept in the log.
+const OUTPUT_LINES: usize = 20;
+const SPINNER: [&str; 4] = ["◐", "◓", "◑", "◒"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Running,
+    Waiting,
+    Done,
+    Failed,
+    Stopped,
+}
+
+impl Status {
+    fn active(self) -> bool {
+        matches!(self, Status::Running | Status::Waiting)
+    }
+    fn word(self) -> &'static str {
+        match self {
+            Status::Running => "running",
+            Status::Waiting => "waiting for you",
+            Status::Done => "done",
+            Status::Failed => "failed",
+            Status::Stopped => "stopped",
+        }
+    }
+}
+
+pub struct Agent {
+    pub id: AgentId,
+    pub tier: String,
+    pub model: String,
+    /// The task, as the user wrote it.
+    pub task: String,
+    pub task_id: String,
+    pub status: Status,
+    started: Instant,
+    ended: Option<Duration>,
+    /// What it did last ("$ cargo test", "✎ edit src/a.rs").
+    doing: String,
+    steps: u32,
+    /// Everything it showed, for /agent <n>.
+    log: Vec<String>,
+    /// Answer text not yet in the log.
+    text: String,
+    pub report: Option<Report>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Agent {
+    fn elapsed(&self) -> Duration {
+        self.ended.unwrap_or_else(|| self.started.elapsed())
+    }
+
+    fn flush_text(&mut self) {
+        let t = std::mem::take(&mut self.text);
+        if !t.trim().is_empty() {
+            self.log.push(t.trim_end().to_string());
+        }
+    }
+}
+
+struct Pending {
+    id: AgentId,
+    question: Question,
+    reply: oneshot::Sender<Reply>,
+    /// Counts questions, so a hidden one is told apart from the next.
+    key: u64,
+}
+
+pub struct Hub {
+    tx: AgentTx,
+    rx: mpsc::UnboundedReceiver<AgentMsg>,
+    pub agents: Vec<Agent>,
+    questions: VecDeque<Pending>,
+    out: Vec<(String, Tint)>,
+    asked: u64,
+}
+
+/// "1m12s", "40s".
+pub fn took(d: Duration) -> String {
+    let s = d.as_secs();
+    if s >= 60 {
+        format!("{}m{:02}s", s / 60, s % 60)
+    } else {
+        format!("{s}s")
+    }
+}
+
+fn short(s: &str, chars: usize) -> String {
+    let one_line = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.chars().count() <= chars {
+        one_line
+    } else {
+        let cut: String = one_line.chars().take(chars.saturating_sub(1)).collect();
+        format!("{cut}…")
+    }
+}
+
+fn tier_tint(tier: &str) -> Tint {
+    if tier == "simple" {
+        Tint::Teal
+    } else {
+        Tint::Rust
+    }
+}
+
+impl Hub {
+    pub fn new() -> Self {
+        let (tx, rx) = mpsc::unbounded_channel();
+        Hub {
+            tx,
+            rx,
+            agents: Vec::new(),
+            questions: VecDeque::new(),
+            out: Vec::new(),
+            asked: 0,
+        }
+    }
+
+    /// The number the next agent gets.
+    pub fn next_id(&self) -> AgentId {
+        self.agents.len() as AgentId + 1
+    }
+
+    /// Run `begun` as the next agent; returns its number.
+    pub fn start(&mut self, env: AgentEnv, session: Session, begun: Begun) -> AgentId {
+        let id = self.next_id();
+        let mut agent = self.add(id, &begun);
+        agent.handle = Some(background::spawn(env, id, session, begun, self.tx.clone()));
+        self.agents.push(agent);
+        id
+    }
+
+    fn add(&self, id: AgentId, begun: &Begun) -> Agent {
+        Agent {
+            id,
+            tier: begun.role().to_string(),
+            model: begun.model().to_string(),
+            task: begun.message().to_string(),
+            task_id: begun.task_id().to_string(),
+            status: Status::Running,
+            started: Instant::now(),
+            ended: None,
+            doing: String::new(),
+            steps: 0,
+            log: Vec::new(),
+            text: String::new(),
+            report: None,
+            handle: None,
+        }
+    }
+
+    /// Agents still at work.
+    pub fn running(&self) -> usize {
+        self.agents.iter().filter(|a| a.status.active()).count()
+    }
+
+    fn agent(&mut self, id: AgentId) -> Option<&mut Agent> {
+        self.agents.iter_mut().find(|a| a.id == id)
+    }
+
+    /// Take in what the agents sent; true when anything changed.
+    pub fn drain(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(msg) = self.rx.try_recv() {
+            changed = true;
+            self.apply(msg);
+        }
+        changed
+    }
+
+    fn apply(&mut self, msg: AgentMsg) {
+        match msg {
+            AgentMsg::Event(id, e) => {
+                let Some(a) = self.agent(id) else { return };
+                if a.status == Status::Stopped {
+                    return;
+                }
+                match e {
+                    Event::Text(t) => a.text.push_str(&t),
+                    Event::Reasoning(_) => {}
+                    Event::ToolStarted(_) => {
+                        a.flush_text();
+                        a.steps += 1;
+                    }
+                    Event::Command(c) => {
+                        a.flush_text();
+                        a.doing = format!("$ {c}");
+                        a.log.push(format!("$ {c}"));
+                    }
+                    Event::CommandDone(r) => {
+                        let mut out = r.stdout.trim_end().to_string();
+                        if !r.stderr.trim().is_empty() {
+                            out.push('\n');
+                            out.push_str(r.stderr.trim_end());
+                        }
+                        let lines: Vec<&str> = out.lines().collect();
+                        for l in lines.iter().take(OUTPUT_LINES) {
+                            a.log.push(format!("  {l}"));
+                        }
+                        if lines.len() > OUTPUT_LINES {
+                            a.log
+                                .push(format!("  … {} more lines", lines.len() - OUTPUT_LINES));
+                        }
+                        if r.exit_code != 0 {
+                            a.log.push(format!("  exit {}", r.exit_code));
+                        }
+                    }
+                    Event::FileChanged { label, diff } => {
+                        a.flush_text();
+                        a.doing = label.clone();
+                        a.log.push(label);
+                        a.log.extend(diff.lines().map(|l| format!("  {l}")));
+                    }
+                    Event::ToolError(t) => {
+                        a.flush_text();
+                        a.log.push(format!("! {t}"));
+                    }
+                    Event::MemorySaved(s) => a.log.push(format!("Memory saved ({}).", s.as_str())),
+                    Event::Note(n) => {
+                        a.flush_text();
+                        a.log.push(format!("· {n}"));
+                    }
+                    Event::Done => a.flush_text(),
+                }
+            }
+            AgentMsg::Ask(id, question, reply) => {
+                let Some(a) = self.agent(id) else { return };
+                if a.status == Status::Stopped {
+                    return; // dropping `reply` answers no
+                }
+                a.status = Status::Waiting;
+                self.asked += 1;
+                self.questions.push_back(Pending {
+                    id,
+                    question,
+                    reply,
+                    key: self.asked,
+                });
+            }
+            AgentMsg::Done(id, report) => {
+                let Some(a) = self.agent(id) else { return };
+                if a.status == Status::Stopped {
+                    return;
+                }
+                a.flush_text();
+                a.ended = Some(a.started.elapsed());
+                a.status = if report.outcome == "error" {
+                    Status::Failed
+                } else {
+                    Status::Done
+                };
+                if !report.tier.is_empty() {
+                    a.tier = report.tier.clone();
+                    a.model = report.model.clone();
+                }
+                a.report = Some(report);
+                a.handle = None;
+                let lines = report_lines(a);
+                self.out.extend(lines);
+                self.questions.retain(|q| q.id != id);
+            }
+        }
+    }
+
+    /// Lines to print above the input, once.
+    pub fn take_output(&mut self) -> Vec<(String, Tint)> {
+        std::mem::take(&mut self.out)
+    }
+
+    /// One row per agent at work, under `frame` (it turns the spinner).
+    pub fn panel(&self, frame: u64) -> Vec<(String, Tint)> {
+        let active: Vec<&Agent> = self.agents.iter().filter(|a| a.status.active()).collect();
+        let mut rows = Vec::new();
+        for a in active.iter().take(PANEL_ROWS) {
+            let mut row = format!("#{} {} · {}", a.id, a.tier, short(&a.task, 40));
+            if a.status == Status::Waiting {
+                rows.push((format!("? {row} · waiting for you"), Tint::Yellow));
+                continue;
+            }
+            if !a.doing.is_empty() {
+                row.push_str(&format!(" · {}", short(&a.doing, 40)));
+            }
+            row.push_str(&format!(" · {}", took(a.elapsed())));
+            let spin = SPINNER[(frame as usize + a.id as usize) % SPINNER.len()];
+            rows.push((format!("{spin} {row}"), tier_tint(&a.tier)));
+        }
+        if active.len() > PANEL_ROWS {
+            rows.push((
+                format!("  and {} more · /agents", active.len() - PANEL_ROWS),
+                Tint::Dim,
+            ));
+        }
+        rows
+    }
+
+    /// The first question waiting, as the editor shows it.
+    pub fn prompt(&self) -> Option<Prompt> {
+        let p = self.questions.front()?;
+        let a = self.agents.iter().find(|a| a.id == p.id)?;
+        let who = format!("#{} {}", a.id, a.tier);
+        let mut lines = Vec::new();
+        let placeholder = match &p.question {
+            Question::Approve(OwnedAsk::Command {
+                command,
+                why,
+                outside,
+            }) => {
+                lines.push((format!("{who} wants to run: {command}"), Tint::Bold));
+                if !outside.is_empty() {
+                    lines.push((
+                        format!("Outside the project: {}", outside.join(", ")),
+                        Tint::Yellow,
+                    ));
+                }
+                lines.push((why.clone(), Tint::Dim));
+                "y to allow · n to refuse · n <why> to say why".to_string()
+            }
+            Question::Approve(OwnedAsk::File { label, diff, why }) => {
+                lines.push((
+                    format!("{who} wants to {}", label.trim_start_matches("✎ ")),
+                    Tint::Bold,
+                ));
+                let diff: Vec<&str> = diff.lines().collect();
+                for l in diff.iter().take(DIFF_LINES) {
+                    let tint = if l.starts_with('+') {
+                        Tint::Green
+                    } else if l.starts_with('-') {
+                        Tint::Red
+                    } else {
+                        Tint::Dim
+                    };
+                    lines.push((l.to_string(), tint));
+                }
+                if diff.len() > DIFF_LINES {
+                    lines.push((
+                        format!(
+                            "… {} more lines (/agent {} shows them)",
+                            diff.len() - DIFF_LINES,
+                            a.id
+                        ),
+                        Tint::Dim,
+                    ));
+                }
+                lines.push((why.clone(), Tint::Dim));
+                "y to allow · n to refuse · n <why> to say why".to_string()
+            }
+            Question::StepLimit { model, steps, alt } => {
+                lines.push((
+                    format!("{who}: {model} used all {steps} steps."),
+                    Tint::Bold,
+                ));
+                if alt.is_empty() {
+                    "m for more steps · s to stop".to_string()
+                } else {
+                    format!("m for more steps · e to move to {alt} · s to stop")
+                }
+            }
+            Question::Costlier { model, why, alt } => {
+                lines.push((format!("{who}: {model}: {why}."), Tint::Yellow));
+                lines.push((format!("Continue on {alt}? It costs more."), Tint::Bold));
+                "y to continue · n to stop".to_string()
+            }
+        };
+        Some(Prompt {
+            key: p.key,
+            lines,
+            placeholder,
+        })
+    }
+
+    /// Whether `text` answers the first question. Only the short answers
+    /// do (and "n <why>"), so a message typed just as a question came is
+    /// never taken for one.
+    pub fn is_answer(&self, text: &str) -> bool {
+        let Some(p) = self.questions.front() else {
+            return false;
+        };
+        let lower = text.trim().to_lowercase();
+        match &p.question {
+            Question::Approve(_) => {
+                matches!(lower.as_str(), "" | "y" | "yes" | "n" | "no") || refusal(&lower).is_some()
+            }
+            Question::StepLimit { .. } => {
+                matches!(
+                    lower.as_str(),
+                    "" | "m" | "more" | "e" | "escalate" | "s" | "stop"
+                )
+            }
+            Question::Costlier { .. } => matches!(lower.as_str(), "" | "y" | "yes" | "n" | "no"),
+        }
+    }
+
+    /// Answer the first question with what the user typed.
+    pub fn answer(&mut self, text: &str) {
+        let Some(p) = self.questions.pop_front() else {
+            return;
+        };
+        let t = text.trim();
+        let lower = t.to_lowercase();
+        let (reply, said) = match &p.question {
+            Question::Approve(ask) => {
+                let what = match ask {
+                    OwnedAsk::Command { command, .. } => command.clone(),
+                    OwnedAsk::File { label, .. } => label.clone(),
+                };
+                match lower.as_str() {
+                    "y" | "yes" => (Reply::Answer(Answer::Approve), format!("allowed: {what}")),
+                    _ => match refusal(t) {
+                        Some(why) if !why.is_empty() => (
+                            Reply::Answer(Answer::Reject(why.to_string())),
+                            format!("refused: {what} (\"{why}\")"),
+                        ),
+                        _ => (
+                            Reply::Answer(Answer::Reject(String::new())),
+                            format!("refused: {what}"),
+                        ),
+                    },
+                }
+            }
+            Question::StepLimit { steps, alt, .. } => match lower.as_str() {
+                "m" | "more" => (
+                    Reply::Limit(LimitChoice::More(*steps)),
+                    format!("{steps} more steps"),
+                ),
+                "e" | "escalate" if !alt.is_empty() => (
+                    Reply::Limit(LimitChoice::Escalate),
+                    format!("moved to {alt}"),
+                ),
+                _ => (
+                    Reply::Limit(LimitChoice::Stop),
+                    "stopped at the step limit".into(),
+                ),
+            },
+            Question::Costlier { alt, .. } => match lower.as_str() {
+                "y" | "yes" => (Reply::Yes(true), format!("continues on {alt}")),
+                _ => (Reply::Yes(false), format!("not moved to {alt}")),
+            },
+        };
+        let _ = p.reply.send(reply);
+        let id = p.id;
+        self.out.push((format!("· #{id} {said}"), Tint::Dim));
+        let still_asking = self.questions.iter().any(|q| q.id == id);
+        if let Some(a) = self.agent(id) {
+            a.log.push(format!("· you: {said}"));
+            if a.status == Status::Waiting && !still_asking {
+                a.status = Status::Running;
+            }
+        }
+    }
+
+    /// Stop an agent at work; returns its task id, to mark in the store.
+    pub fn stop(&mut self, id: AgentId) -> Option<String> {
+        let a = self.agent(id)?;
+        if !a.status.active() {
+            return None;
+        }
+        if let Some(h) = a.handle.take() {
+            h.abort();
+        }
+        a.flush_text();
+        a.status = Status::Stopped;
+        a.ended = Some(a.started.elapsed());
+        let task = a.task_id.clone();
+        self.questions.retain(|q| q.id != id);
+        Some(task)
+    }
+
+    /// Stop every agent at work; returns their task ids.
+    pub fn stop_all(&mut self) -> Vec<String> {
+        let ids: Vec<AgentId> = self
+            .agents
+            .iter()
+            .filter(|a| a.status.active())
+            .map(|a| a.id)
+            .collect();
+        ids.into_iter().filter_map(|id| self.stop(id)).collect()
+    }
+
+    /// One line per agent, for /agents.
+    pub fn list(&self) -> Vec<(String, Tint)> {
+        self.agents
+            .iter()
+            .map(|a| {
+                let mut s = format!(
+                    "#{} {:<8} {:<16} {:>7}  {}",
+                    a.id,
+                    a.tier,
+                    a.status.word(),
+                    took(a.elapsed()),
+                    short(&a.task, 60)
+                );
+                if let Some(r) = &a.report {
+                    s.push_str(&format!(
+                        "  ({} steps, ${:.4}{})",
+                        r.steps,
+                        r.cost,
+                        if r.unpriced { "+" } else { "" }
+                    ));
+                }
+                let tint = match a.status {
+                    Status::Running => tier_tint(&a.tier),
+                    Status::Waiting => Tint::Yellow,
+                    Status::Done => Tint::Plain,
+                    Status::Failed => Tint::Red,
+                    Status::Stopped => Tint::Dim,
+                };
+                (s, tint)
+            })
+            .collect()
+    }
+
+    /// An agent's whole log and report, for /agent <n>.
+    pub fn detail(&self, id: AgentId) -> Option<Vec<(String, Tint)>> {
+        let a = self.agents.iter().find(|a| a.id == id)?;
+        let mut lines = vec![(
+            format!(
+                "#{} {} · {} · {} · {}",
+                a.id,
+                a.tier,
+                a.model,
+                a.status.word(),
+                took(a.elapsed())
+            ),
+            Tint::Bold,
+        )];
+        lines.push((format!("Task: {}", a.task), Tint::Plain));
+        for l in &a.log {
+            let tint = if l.starts_with("$ ") || l.starts_with('✎') {
+                Tint::Bold
+            } else if l.starts_with("! ") {
+                Tint::Yellow
+            } else {
+                Tint::Dim
+            };
+            lines.push((l.clone(), tint));
+        }
+        if !a.text.trim().is_empty() {
+            lines.push((a.text.trim_end().to_string(), Tint::Plain));
+        }
+        Some(lines)
+    }
+
+    /// The agents, for the chat model's instructions: so "how is #2 going?"
+    /// has an answer. "" when there are none.
+    pub fn roster(&self, except: Option<AgentId>) -> String {
+        let mut s = String::new();
+        for a in self.agents.iter().filter(|a| Some(a.id) != except) {
+            s.push_str(&format!(
+                "- #{} {} ({}), {} after {}: \"{}\"",
+                a.id,
+                a.tier,
+                a.model,
+                a.status.word(),
+                took(a.elapsed()),
+                short(&a.task, 200)
+            ));
+            if a.status.active() && !a.doing.is_empty() {
+                s.push_str(&format!("; last: {}", a.doing));
+            }
+            if let Some(r) = &a.report
+                && !r.text.is_empty()
+            {
+                s.push_str(&format!(". Report: {}", short(&r.text, REPORT_CHARS)));
+            }
+            s.push('\n');
+        }
+        if s.is_empty() {
+            return s;
+        }
+        format!("Background agents in this chat:\n{s}")
+    }
+
+    /// The instructions for agent `id` about its place in the chat.
+    pub fn agent_work(&self, id: AgentId) -> String {
+        let mut s = format!(
+            "You are background agent #{id}: you work while the user goes on chatting, and they see your last \
+             message as your report, so make it complete and short. Other agents may be working in this \
+             project at the same time: don't change files another agent is working on.\n"
+        );
+        s.push_str(&self.roster(Some(id)));
+        s
+    }
+}
+
+/// The reason in "n <why>" or "no, <why>" (None: not a refusal with one).
+fn refusal(text: &str) -> Option<&str> {
+    let lower = text.to_lowercase();
+    for p in ["no,", "no ", "n,", "n "] {
+        if lower.starts_with(p) {
+            return Some(text[p.len()..].trim());
+        }
+    }
+    None
+}
+
+/// The report of a finished agent, as printed in the chat.
+fn report_lines(a: &Agent) -> Vec<(String, Tint)> {
+    let Some(r) = &a.report else {
+        return Vec::new();
+    };
+    let word = match r.outcome.as_str() {
+        "ok" => "done",
+        "step_limit" => "stopped at the step limit",
+        "stuck" => "stuck",
+        "provider_error" => "the model failed",
+        _ => "failed",
+    };
+    let head = format!(
+        "── #{} {} · {} · {} steps · ${:.4}{} · {}",
+        a.id,
+        a.tier,
+        word,
+        r.steps,
+        r.cost,
+        if r.unpriced { "+" } else { "" },
+        took(a.elapsed())
+    );
+    let tint = if r.outcome == "ok" {
+        tier_tint(&a.tier)
+    } else {
+        Tint::Red
+    };
+    let mut lines = vec![(head, tint)];
+    let body = if !r.text.is_empty() {
+        r.text.clone()
+    } else if let Some(e) = &r.error {
+        format!("Error: {e}")
+    } else {
+        // no answer: what it said last
+        a.log
+            .iter()
+            .rev()
+            .find(|l| l.starts_with("· "))
+            .cloned()
+            .unwrap_or_else(|| "(no report)".into())
+    };
+    lines.extend(body.lines().map(|l| (l.to_string(), Tint::Plain)));
+    lines.push((
+        format!("   /agent {} shows everything it did", a.id),
+        Tint::Dim,
+    ));
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use omx_core::tools::ExecResult;
+
+    fn hub_with(n: u32) -> Hub {
+        let mut h = Hub::new();
+        for id in 1..=n {
+            h.agents.push(Agent {
+                id,
+                tier: if id % 2 == 1 { "simple" } else { "complex" }.into(),
+                model: "x/m".into(),
+                task: format!("task {id}"),
+                task_id: format!("t{id}"),
+                status: Status::Running,
+                started: Instant::now(),
+                ended: None,
+                doing: String::new(),
+                steps: 0,
+                log: Vec::new(),
+                text: String::new(),
+                report: None,
+                handle: None,
+            });
+        }
+        h
+    }
+
+    fn send(h: &mut Hub, m: AgentMsg) {
+        h.tx.send(m).unwrap();
+        assert!(h.drain());
+    }
+
+    #[test]
+    fn events_fill_the_panel_and_the_log() {
+        let mut h = hub_with(1);
+        send(
+            &mut h,
+            AgentMsg::Event(1, Event::Text("Plan: 1. test".into())),
+        );
+        send(
+            &mut h,
+            AgentMsg::Event(1, Event::ToolStarted("execute_bash".into())),
+        );
+        send(
+            &mut h,
+            AgentMsg::Event(1, Event::Command("cargo test".into())),
+        );
+        send(
+            &mut h,
+            AgentMsg::Event(
+                1,
+                Event::CommandDone(ExecResult {
+                    stdout: "ok".into(),
+                    stderr: String::new(),
+                    exit_code: 1,
+                    ..Default::default()
+                }),
+            ),
+        );
+        let panel = h.panel(0);
+        assert_eq!(panel.len(), 1);
+        assert!(
+            panel[0]
+                .0
+                .starts_with("◓ #1 simple · task 1 · $ cargo test · 0s"),
+            "{panel:?}"
+        );
+        let log = h.detail(1).unwrap();
+        let text: Vec<&str> = log.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(
+            &text[2..],
+            ["Plan: 1. test", "$ cargo test", "  ok", "  exit 1"]
+        );
+        assert!(!h.drain(), "nothing new");
+    }
+
+    #[test]
+    fn questions_wait_in_order_and_answers_go_back() {
+        let mut h = hub_with(2);
+        let (tx1, mut rx1) = oneshot::channel();
+        let (tx2, mut rx2) = oneshot::channel();
+        let cmd = |c: &str| {
+            Question::Approve(OwnedAsk::Command {
+                command: c.into(),
+                why: "a command".into(),
+                outside: vec![],
+            })
+        };
+        send(&mut h, AgentMsg::Ask(2, cmd("make"), tx1));
+        send(
+            &mut h,
+            AgentMsg::Ask(
+                1,
+                Question::Costlier {
+                    model: "a".into(),
+                    why: "stuck".into(),
+                    alt: "b".into(),
+                },
+                tx2,
+            ),
+        );
+        assert_eq!(h.agents[1].status, Status::Waiting);
+        assert!(h.panel(0)[1].0.starts_with("? #2 complex"));
+        let p = h.prompt().unwrap();
+        assert_eq!(p.lines[0].0, "#2 complex wants to run: make");
+        assert!(p.placeholder.starts_with("y to allow"));
+        assert!(!h.is_answer("how is it going?"), "a message, not an answer");
+        assert!(h.is_answer("y") && h.is_answer("") && h.is_answer("N, not now"));
+        h.answer("n not now");
+        assert_eq!(
+            rx1.try_recv().unwrap(),
+            Reply::Answer(Answer::Reject("not now".into()))
+        );
+        assert_eq!(h.agents[1].status, Status::Running);
+        let p = h.prompt().unwrap();
+        assert_eq!(p.lines[1].0, "Continue on b? It costs more.");
+        h.answer("y");
+        assert_eq!(rx2.try_recv().unwrap(), Reply::Yes(true));
+        assert!(h.prompt().is_none());
+        let out: Vec<String> = h.take_output().into_iter().map(|l| l.0).collect();
+        assert_eq!(
+            out,
+            ["· #2 refused: make (\"not now\")", "· #1 continues on b"]
+        );
+    }
+
+    #[test]
+    fn a_finished_agent_prints_its_report_and_joins_the_roster() {
+        let mut h = hub_with(2);
+        send(
+            &mut h,
+            AgentMsg::Done(
+                2,
+                Report {
+                    outcome: "ok".into(),
+                    tier: "complex".into(),
+                    model: "x/strong".into(),
+                    steps: 3,
+                    cost: 0.0123,
+                    text: "Fixed the tests.\nAll pass.".into(),
+                    ..Default::default()
+                },
+            ),
+        );
+        assert_eq!(h.running(), 1);
+        let out = h.take_output();
+        assert!(
+            out[0]
+                .0
+                .starts_with("── #2 complex · done · 3 steps · $0.0123 · ")
+        );
+        assert_eq!(out[1].0, "Fixed the tests.");
+        assert_eq!(out[2].0, "All pass.");
+        let roster = h.roster(None);
+        assert!(roster.contains("#2 complex (x/strong), done"), "{roster}");
+        assert!(roster.contains("Report: Fixed the tests. All pass."));
+        assert!(h.agent_work(3).contains("#1 simple"));
+        assert!(!h.agent_work(1).contains("- #1 "));
+    }
+
+    #[test]
+    fn stopping_drops_its_questions_and_later_messages() {
+        let mut h = hub_with(1);
+        let (tx, mut rx) = oneshot::channel();
+        send(
+            &mut h,
+            AgentMsg::Ask(
+                1,
+                Question::StepLimit {
+                    model: "m".into(),
+                    steps: 8,
+                    alt: String::new(),
+                },
+                tx,
+            ),
+        );
+        assert_eq!(h.stop(1), Some("t1".into()));
+        assert!(h.prompt().is_none());
+        assert!(rx.try_recv().is_err(), "no answer: the agent reads a no");
+        assert_eq!(h.stop(1), None, "already stopped");
+        send(&mut h, AgentMsg::Done(1, Report::default()));
+        assert_eq!(h.agents[0].status, Status::Stopped);
+        assert!(h.take_output().is_empty());
+        assert!(h.panel(0).is_empty());
+    }
+}
