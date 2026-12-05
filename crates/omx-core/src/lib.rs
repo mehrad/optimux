@@ -8,8 +8,10 @@
 pub mod config;
 pub mod error;
 pub mod llm;
+pub mod memory;
 pub mod paths;
 pub mod pricing;
+pub mod project;
 pub mod providers;
 pub mod router;
 pub mod security;
