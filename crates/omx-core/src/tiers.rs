@@ -1,0 +1,567 @@
+//! A request from start to end: pick the tier, run it, escalate or fall
+//! back, record the task (ports `main.handle_prompt`, `resolve_tier`,
+//! `fallback_for` and `_run_with_fallback`).
+//!
+//! Rules:
+//! - `/simple` and `/complex` pin the tier; `/model <id>` overrides the model.
+//! - The Conductor may move a chat up to Complex at any time; it moves it
+//!   back down only after the last turn finished normally.
+//! - Simple escalates to Complex when it is stuck (step limit, the same
+//!   tool call twice); a provider failure falls back in either direction.
+//! - Moving to the costlier model asks first (stuck: when
+//!   `confirm_auto_escalate` is on; provider failure: always).
+//! - An escalation for being stuck keeps the chat on Complex.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+use rusqlite::params;
+
+use crate::agent::{self, Ctx, Outcome, Tally};
+use crate::config::Routing;
+use crate::llm::Message;
+use crate::providers::Cooldowns;
+use crate::router::{self, Tier};
+use crate::store::{self, Store};
+use crate::tools::{Event, LimitChoice, Ui};
+use crate::usage;
+
+/// One chat's state.
+#[derive(Debug, Clone, Default)]
+pub struct Session {
+    pub id: String,
+    pub history: Vec<Message>,
+    /// None until the first request is routed.
+    pub tier: Option<Tier>,
+    pub pinned: bool,
+    /// `/model <id>`: every request goes to this model, no routing.
+    pub model_override: Option<String>,
+    /// The last turn finished normally (the Conductor may move the chat down).
+    pub last_turn_ok: bool,
+}
+
+impl Session {
+    pub fn new(id: impl Into<String>) -> Self {
+        Session {
+            id: id.into(),
+            ..Default::default()
+        }
+    }
+
+    /// `/new`: a fresh chat with the same id prefix rules (caller picks the id).
+    pub fn reset(&mut self, id: impl Into<String>) {
+        *self = Session::new(id);
+    }
+}
+
+/// `/simple text` → (Some(Simple), "text"); anything else → (None, unchanged).
+pub fn parse_tier_command(message: &str) -> (Option<Tier>, &str) {
+    let trimmed = message.trim_start();
+    for (cmd, tier) in [("/simple", Tier::Simple), ("/complex", Tier::Complex)] {
+        if let Some(rest) = trimmed.strip_prefix(cmd)
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            return (Some(tier), rest.trim());
+        }
+    }
+    (None, message)
+}
+
+/// A new id (time-based, unique within the process).
+pub fn new_id(prefix: &str) -> String {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!(
+        "{prefix}{:x}{:04x}",
+        nanos,
+        N.fetch_add(1, Ordering::Relaxed) & 0xffff
+    )
+}
+
+/// The model of a tier in a routing ("" = not set).
+pub fn model_of(routing: &Routing, tier: Tier) -> &str {
+    match tier {
+        Tier::Simple => &routing.simple,
+        Tier::Complex => &routing.complex,
+    }
+}
+
+/// Simple escalates to Complex, Complex falls back to Simple. None when there
+/// is no other model, it is the same model, or it is in cooldown.
+pub fn fallback_for(
+    tier: Tier,
+    model: &str,
+    routing: &Routing,
+    cooldowns: &Cooldowns,
+) -> Option<(Tier, String)> {
+    let other = tier.other();
+    let m = model_of(routing, other);
+    if m.is_empty() || m == model || !cooldowns.is_available(m) {
+        return None;
+    }
+    Some((other, m.to_string()))
+}
+
+// ------------------------------------------------------------------ tasks
+
+/// How a request ended, as stored in `tasks.outcome`.
+fn outcome_name(o: Outcome) -> &'static str {
+    match o {
+        Outcome::Ok => "ok",
+        Outcome::LoopLimit => "step_limit",
+        Outcome::Aborted => "stuck",
+    }
+}
+
+fn insert_task(store: &Store, id: &str, session: &str, project: &str) -> crate::Result<()> {
+    store.conn().execute(
+        "INSERT INTO tasks (id, ts, session, project, kind) VALUES (?1, ?2, ?3, ?4, 'chat')",
+        params![id, store::now(), session, project],
+    )?;
+    Ok(())
+}
+
+/// The finished task: where it ran and how it went.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TaskRow {
+    pub tier: String,
+    pub model: String,
+    pub conductor_model: Option<String>,
+    pub conductor_tier: Option<String>,
+    pub conductor_error: Option<String>,
+    pub escalation_reason: Option<String>,
+    pub outcome: String,
+}
+
+fn finish_task(
+    store: &Store,
+    id: &str,
+    row: &TaskRow,
+    tally: &Tally,
+    ms: u64,
+) -> crate::Result<()> {
+    store.conn().execute(
+        "UPDATE tasks SET tier = ?2, model = ?3, conductor_model = ?4, conductor_tier = ?5, conductor_error = ?6,
+            escalated = ?7, escalation_reason = ?8, outcome = ?9, steps = ?10, calls = ?11, cost = ?12,
+            calls_without_cost = ?13, duration_ms = ?14 WHERE id = ?1",
+        params![
+            id,
+            row.tier,
+            row.model,
+            row.conductor_model,
+            row.conductor_tier,
+            row.conductor_error,
+            row.escalation_reason.is_some() as i64,
+            row.escalation_reason,
+            row.outcome,
+            tally.steps,
+            tally.calls,
+            tally.cost,
+            tally.calls_without_cost,
+            ms as i64,
+        ],
+    )?;
+    Ok(())
+}
+
+// ----------------------------------------------------------------- routing
+
+/// The tier for a new request (routing happens between requests, never
+/// within one). Meters the Conductor call.
+async fn resolve_tier(
+    ctx: &Ctx<'_>,
+    store: &mut Store,
+    ui: &mut dyn Ui,
+    session: &mut Session,
+    prompt: &str,
+    tally: &mut Tally,
+    row: &mut TaskRow,
+) -> crate::Result<Tier> {
+    if session.pinned
+        && let Some(t) = session.tier
+    {
+        return Ok(t);
+    }
+    let routing = &ctx.config.routing;
+    let d = router::route(ctx.provider, ctx.cooldowns, routing, ctx.tools.mask, prompt).await?;
+    if let Some(u) = d.usage {
+        tally.calls += 1;
+        agent::meter(ctx, store, tally, "conductor", &d.model, u, d.ms, false);
+    }
+    let off = routing.conductor_off();
+    row.conductor_model = Some(d.model.clone());
+    if !d.note.is_empty() {
+        row.conductor_error = Some(d.note.clone());
+        ui.event(Event::Note(format!(
+            "The Conductor ({}) couldn't decide: {}. This request starts on the simple tier.",
+            d.model, d.note
+        )));
+    } else if !off {
+        row.conductor_tier = Some(d.tier.as_str().into());
+    }
+    if off && let Some(t) = session.tier {
+        return Ok(t); // Conductor off: only escalation changes the tier
+    }
+    let tier = match (d.tier, session.tier) {
+        (Tier::Complex, prev) => {
+            if prev == Some(Tier::Simple) {
+                ui.event(Event::Note(
+                    "Conductor: this request looks complex; moving the chat to the complex tier."
+                        .into(),
+                ));
+            }
+            Tier::Complex
+        }
+        (Tier::Simple, Some(Tier::Complex)) if !session.last_turn_ok => Tier::Complex,
+        (Tier::Simple, Some(Tier::Complex)) => {
+            ui.event(Event::Note(
+                "Conductor: this looks like a new, simpler request; moving the chat back to the simple tier.".into(),
+            ));
+            Tier::Simple
+        }
+        (Tier::Simple, _) => Tier::Simple,
+    };
+    session.tier = Some(tier);
+    Ok(tier)
+}
+
+/// Where a request runs: a tier of the routing, or an override.
+#[derive(Debug, Clone, PartialEq)]
+enum Seat {
+    Tier(Tier),
+    Override,
+}
+
+impl Seat {
+    fn role(&self) -> &'static str {
+        match self {
+            Seat::Tier(t) => t.as_str(),
+            Seat::Override => "override",
+        }
+    }
+}
+
+/// Handle one message of the chat. `ctx.task_id` is ignored: a task is
+/// made here. Returns the task id (None for a bare `/simple` or `/complex`).
+pub async fn handle(
+    ctx: &Ctx<'_>,
+    store: &mut Store,
+    ui: &mut dyn Ui,
+    session: &mut Session,
+    message: &str,
+) -> crate::Result<Option<String>> {
+    let (pin, message) = parse_tier_command(message);
+    if let Some(t) = pin {
+        session.tier = Some(t);
+        session.pinned = true;
+        if message.is_empty() {
+            ui.event(Event::Note(format!(
+                "Using the {} tier for this chat.",
+                t.as_str()
+            )));
+            return Ok(None);
+        }
+    }
+    let task_id = new_id("t");
+    insert_task(store, &task_id, &session.id, ctx.project_key)?;
+    let ctx = Ctx {
+        provider: ctx.provider,
+        cooldowns: ctx.cooldowns,
+        config: ctx.config,
+        tools: crate::tools::ToolEnv { ..ctx.tools },
+        project_key: ctx.project_key,
+        task_id: Some(&task_id),
+        retry_delay: ctx.retry_delay,
+    };
+    let started = Instant::now();
+    let mut tally = Tally::default();
+    let mut row = TaskRow::default();
+    let result = run_request(&ctx, store, ui, session, message, &mut tally, &mut row).await;
+    if let Err(e) = &result {
+        row.outcome = "error".into();
+        ui.event(Event::Note(format!("Error: {e}")));
+    }
+    finish_task(
+        store,
+        &task_id,
+        &row,
+        &tally,
+        started.elapsed().as_millis() as u64,
+    )?;
+    result.map(|_| Some(task_id))
+}
+
+async fn run_request(
+    ctx: &Ctx<'_>,
+    store: &mut Store,
+    ui: &mut dyn Ui,
+    session: &mut Session,
+    message: &str,
+    tally: &mut Tally,
+    row: &mut TaskRow,
+) -> crate::Result<()> {
+    let routing = &ctx.config.routing;
+    let (mut seat, mut model) = match &session.model_override {
+        Some(m) => (Seat::Override, m.clone()),
+        None => {
+            let tier = resolve_tier(ctx, store, ui, session, message, tally, row).await?;
+            let model = model_of(routing, tier).to_string();
+            if model.is_empty() {
+                return Err(crate::Error::Invalid(format!(
+                    "routing.{} isn't set: add it to ~/.omx/config.toml or run `omx init`.",
+                    tier.as_str()
+                )));
+            }
+            (Seat::Tier(tier), model)
+        }
+    };
+    // Don't spend a request on a model known to be down (this switch isn't sticky)
+    if let Seat::Tier(tier) = seat
+        && let Some(info) = ctx.cooldowns.cooldown(&model)
+    {
+        match fallback_for(tier, &model, routing, ctx.cooldowns) {
+            Some((alt_tier, alt)) => {
+                if alt_tier == Tier::Complex
+                    && !ui.allow_costlier(&model, &info.summary, &alt).await
+                {
+                    row.tier = tier.as_str().into();
+                    row.model = model.clone();
+                    row.outcome = "provider_error".into();
+                    ui.event(Event::Note(format!(
+                        "Stopped: {model} isn't answering ({}).",
+                        info.summary
+                    )));
+                    return Ok(());
+                }
+                ui.event(Event::Note(format!(
+                    "Skipping {model} ({}); using {alt}.",
+                    info.summary
+                )));
+                seat = Seat::Tier(alt_tier);
+                model = alt;
+            }
+            None => {
+                ui.event(Event::Note(format!(
+                    "{model} is paused after errors: {}.",
+                    info.summary
+                )));
+            }
+        }
+    }
+    ui.event(Event::Note(format!("Routed to: {model} ({})", seat.role())));
+    row.tier = seat.role().into();
+    row.model = model.clone();
+
+    let memory = crate::memory::context(store, Some((ctx.project_key, &ctx.tools.project.name)))?;
+    let system = crate::prompt::executor_prompt(
+        &ctx.tools.mask.mask_str(&memory),
+        &ctx.tools.project.root.to_string_lossy(),
+    );
+    let mut messages = agent::build_messages(&system, &session.history, message);
+    session.last_turn_ok = false;
+
+    let steps_for = |seat: &Seat| {
+        ctx.config.max_steps(match seat {
+            Seat::Tier(t) => t.as_str(),
+            Seat::Override => "complex",
+        })
+    };
+    'request: {
+        let role = seat.role();
+        let mut steps = steps_for(&seat);
+        let mut result =
+            agent::run_turn(ctx, store, ui, &model, role, &mut messages, steps, tally).await;
+        // Out of steps: ask what to do, and run on here when more are asked for
+        let mut chose_escalate = false;
+        while matches!(result, Ok(Outcome::LoopLimit)) && ctx.config.settings.confirm_auto_escalate
+        {
+            let alt = match &seat {
+                Seat::Tier(Tier::Simple) => {
+                    fallback_for(Tier::Simple, &model, routing, ctx.cooldowns)
+                }
+                _ => None,
+            };
+            let alt_model = alt.map(|a| a.1).unwrap_or_default();
+            match ui.step_limit(&model, steps, &alt_model).await {
+                LimitChoice::More(n) => {
+                    steps = n.max(1);
+                    ui.event(Event::Note(format!(
+                        "{model} goes on for {steps} more steps."
+                    )));
+                    result =
+                        agent::run_turn(ctx, store, ui, &model, role, &mut messages, steps, tally)
+                            .await;
+                }
+                LimitChoice::Escalate if !alt_model.is_empty() => {
+                    chose_escalate = true;
+                    break;
+                }
+                _ => {
+                    row.outcome = outcome_name(Outcome::LoopLimit).into();
+                    ui.event(Event::Note(format!(
+                        "Stopped at the step limit. Send a message to go on with {model}."
+                    )));
+                    session.history = agent::trim_history(
+                        agent::compact_history(&messages[1..]),
+                        agent::HISTORY_CAP,
+                    );
+                    return Ok(());
+                }
+            }
+        }
+
+        let (reason, provider_problem) = match &result {
+            Ok(Outcome::Ok) => (None, false),
+            Ok(Outcome::LoopLimit) => (Some(format!("step limit ({steps}) reached")), false),
+            Ok(Outcome::Aborted) => (Some("model repeated the same tool call".to_string()), false),
+            Err(f) => (Some(format!("{} {}", f.model(), f.info().summary)), true),
+        };
+        row.outcome = match &result {
+            Ok(o) => outcome_name(*o).into(),
+            Err(_) => "provider_error".into(),
+        };
+        session.last_turn_ok = matches!(result, Ok(Outcome::Ok));
+        let Some(reason) = reason else { break 'request };
+
+        let tier = match &seat {
+            Seat::Tier(t) => Some(*t),
+            Seat::Override => None,
+        };
+        let fallback = match tier {
+            Some(t) if t == Tier::Simple || provider_problem => {
+                fallback_for(t, &model, routing, ctx.cooldowns)
+            }
+            _ => None,
+        };
+        let Some((fb_tier, fb_model)) = fallback else {
+            if provider_problem {
+                let hint = match &seat {
+                    Seat::Override => {
+                        "Pick another model with /model, or /model auto to route again.".to_string()
+                    }
+                    Seat::Tier(t) => {
+                        let other = model_of(routing, t.other());
+                        if !other.is_empty() && other != model {
+                            format!("Fallback {other} is unavailable too.")
+                        } else {
+                            "No fallback model is configured.".to_string()
+                        }
+                    }
+                };
+                ui.event(Event::Note(format!("{reason}. {hint}")));
+            } else if reason.starts_with("step limit") {
+                ui.event(Event::Note(format!(
+                    "{model} used all {steps} steps for this request."
+                )));
+            }
+            break 'request;
+        };
+        if fb_tier == Tier::Complex && !chose_escalate {
+            let ask = provider_problem || ctx.config.settings.confirm_auto_escalate;
+            if ask && !ui.allow_costlier(&model, &reason, &fb_model).await {
+                ui.event(Event::Note(format!(
+                    "Not moved to {fb_model}. Send a new message to go on with {model}, or /complex to switch."
+                )));
+                break 'request;
+            }
+        }
+        if fb_tier == Tier::Complex {
+            ui.event(Event::Note(format!("Escalated to {fb_model}: {reason}")));
+        } else {
+            ui.event(Event::Note(format!("Fell back to {fb_model}: {reason}")));
+        }
+        if fb_tier == Tier::Complex && !provider_problem {
+            session.tier = Some(Tier::Complex); // the task proved hard: stay on Complex for this chat
+            row.escalation_reason = Some(reason.clone());
+            // the stuck model's calls wouldn't have happened on the reference: pure overhead
+            if let Some(id) = ctx.task_id {
+                usage::zero_reference(store, id, seat.role())?;
+            }
+        }
+        seat = Seat::Tier(fb_tier);
+        model = fb_model;
+        row.tier = seat.role().into();
+        row.model = model.clone();
+        // A fallback runs once: its own failure ends the request
+        let role = seat.role();
+        let steps = steps_for(&seat);
+        let result =
+            agent::run_turn(ctx, store, ui, &model, role, &mut messages, steps, tally).await;
+        row.outcome = match &result {
+            Ok(o) => outcome_name(*o).into(),
+            Err(_) => "provider_error".into(),
+        };
+        session.last_turn_ok = matches!(result, Ok(Outcome::Ok));
+        match result {
+            Ok(Outcome::LoopLimit) => ui.event(Event::Note(format!(
+                "{model} used all {steps} steps for this request."
+            ))),
+            Err(f) => ui.event(Event::Note(format!(
+                "{reason}. Fallback {model} also failed: {}",
+                f.info().summary
+            ))),
+            _ => {}
+        }
+    }
+    session.history =
+        agent::trim_history(agent::compact_history(&messages[1..]), agent::HISTORY_CAP);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tier_commands() {
+        assert_eq!(
+            parse_tier_command("/complex fix the build"),
+            (Some(Tier::Complex), "fix the build")
+        );
+        assert_eq!(parse_tier_command("/simple"), (Some(Tier::Simple), ""));
+        assert_eq!(parse_tier_command("/simpler x"), (None, "/simpler x"));
+        assert_eq!(parse_tier_command("hello"), (None, "hello"));
+    }
+
+    #[test]
+    fn fallbacks() {
+        let r = Routing {
+            conductor: "off".into(),
+            simple: "a/s".into(),
+            complex: "a/c".into(),
+        };
+        let cd = Cooldowns::new();
+        assert_eq!(
+            fallback_for(Tier::Simple, "a/s", &r, &cd),
+            Some((Tier::Complex, "a/c".into()))
+        );
+        assert_eq!(
+            fallback_for(Tier::Complex, "a/c", &r, &cd),
+            Some((Tier::Simple, "a/s".into()))
+        );
+        let same = Routing {
+            complex: "a/s".into(),
+            ..r.clone()
+        };
+        assert_eq!(fallback_for(Tier::Simple, "a/s", &same, &cd), None);
+        cd.mark_unavailable(
+            "a/c",
+            60.0,
+            crate::providers::ProviderError {
+                kind: crate::providers::ErrorKind::Quota,
+                summary: "x".into(),
+                retry_after: None,
+                status: None,
+            },
+        );
+        assert_eq!(fallback_for(Tier::Simple, "a/s", &r, &cd), None);
+    }
+
+    #[test]
+    fn ids_are_unique() {
+        assert_ne!(new_id("t"), new_id("t"));
+    }
+}

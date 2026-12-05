@@ -65,16 +65,30 @@ impl Thinking {
 }
 
 /// How much the model may do without asking (ports `core/autonomy.py`).
+/// At every level the hard limits ask: publishing, deleting, installing,
+/// network use, system changes, commands that can't be read, paths outside
+/// the project.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Autonomy {
-    /// Ask before every command and file change.
+    /// Every command and file change waits for the user.
     #[default]
     Supervised,
-    /// File changes inside the project go ahead; commands still ask.
-    Edits,
-    /// Nothing asks.
-    Auto,
+    /// File changes and ordinary commands in the project go ahead; git
+    /// history changes and whole-file rewrites still ask.
+    Checkpointed,
+    /// Also commits and rewrites files; only the hard limits ask.
+    Autonomous,
+}
+
+impl Autonomy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Autonomy::Supervised => "supervised",
+            Autonomy::Checkpointed => "checkpointed",
+            Autonomy::Autonomous => "autonomous",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
