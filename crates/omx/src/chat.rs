@@ -597,23 +597,37 @@ pub async fn run(app: &mut App) -> Result<()> {
     }
     let started = omx_core::store::now();
     let mut history: Vec<String> = Vec::new();
+    // the editor, until it can't read this terminal; then the plain prompt
+    let mut editor_on = tty;
     loop {
-        let line = if tty {
+        let mut read = None;
+        if editor_on {
             ui.newline();
             println!();
             let (cost, unpriced) = chat_cost(app, &project.key, &session.id, started);
             let status = status_bar(&config, &session, cost, unpriced);
             let mut state = editor::State::new(COMMANDS, &history);
-            match editor::read(&mut state, &status)? {
-                editor::Input::Line(l) => l,
-                editor::Input::Exit => break,
+            match editor::read(&mut state, &status) {
+                Ok(editor::Input::Line(l)) => read = Some(l),
+                Ok(editor::Input::Exit) => break,
+                Err(e) => {
+                    editor_on = false;
+                    println!(
+                        "{}",
+                        style.dim(&format!("· The / menu and status bar are off: {e}."))
+                    );
+                }
             }
-        } else {
-            let Some(line) = ui.ask(&style.bold("> ")) else {
-                println!();
-                break;
-            };
-            line
+        }
+        let line = match read {
+            Some(l) => l,
+            None => {
+                let Some(line) = ui.ask(&style.bold("> ")) else {
+                    println!();
+                    break;
+                };
+                line
+            }
         };
         if tty && !line.trim().is_empty() && history.last() != Some(&line) {
             history.push(line.clone());

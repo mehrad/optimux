@@ -553,10 +553,13 @@ fn erase(out: &mut impl Write, drawn: usize) -> std::io::Result<()> {
 }
 
 /// Read one message (or /command). The input area is replaced by the
-/// message once it is sent.
+/// message once it is sent. Errors before drawing anything when the
+/// terminal's input can't be read this way, so the caller can fall back.
 pub fn read(state: &mut State, status: &Status) -> std::io::Result<Input> {
     let colors = Colors::detect();
     let mut out = std::io::stdout();
+    // starts the input reader: fails here, not halfway through a frame
+    event::poll(Duration::ZERO)?;
     let _raw = Raw::on()?;
     let mut drawn = 0;
     draw(&mut out, state, status, colors, &mut drawn)?;

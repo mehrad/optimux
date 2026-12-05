@@ -1,5 +1,6 @@
 # Builds omx for macOS and Linux when a version tag (v0.10.0, ...) is pushed,
-# and attaches the binaries to a GitHub Release. install.sh downloads them,
+# or when auto-release.yml tags a merge, and attaches the binaries to a
+# GitHub Release. install.sh downloads them,
 # so nobody needs Rust to install omx.
 name: Release
 
@@ -11,6 +12,13 @@ on:
       tag:
         description: "Existing tag to build and release (e.g. v0.10.0)"
         required: true
+  # from auto-release.yml, which tags a merge into main
+  workflow_call:
+    inputs:
+      tag:
+        description: "Existing tag to build and release"
+        required: true
+        type: string
 
 permissions:
   contents: read
