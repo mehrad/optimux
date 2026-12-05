@@ -557,26 +557,41 @@ fn pick_by_id(
     }))
 }
 
+/// Each role's model and price, one line each, after `indent`.
+pub fn router_rows(app: &App, routing: &omx_core::config::Routing, indent: &str) -> Vec<String> {
+    let teal = Style::new().color256(37);
+    let dim = Style::new().dim();
+    let picks = [&routing.conductor, &routing.simple, &routing.complex];
+    let width = picks.iter().map(|p| p.len()).max().unwrap_or(0);
+    ROLES
+        .iter()
+        .zip(picks)
+        .map(|(role, id)| {
+            let (id, price) = if id == "off" {
+                (
+                    "off".to_string(),
+                    "every request goes to Simple".to_string(),
+                )
+            } else {
+                (id.clone(), price(app, id))
+            };
+            format!(
+                "{indent}{} {:<width$}   {}",
+                teal.apply_to(format!("{:<10}", role.name)),
+                id,
+                dim.apply_to(price)
+            )
+        })
+        .collect()
+}
+
 /// "Your router": each role's model and price, and where it was saved.
 pub fn print_router(app: &App) {
     let teal = Style::new().color256(37).bold();
     let dim = Style::new().dim();
-    let r = &app.loaded.config.routing;
-    let picks = [r.conductor.clone(), r.simple.clone(), r.complex.clone()];
     println!("\n  {}", teal.apply_to("Your router"));
-    let width = picks.iter().map(|p| p.len()).max().unwrap_or(0);
-    for (role, id) in ROLES.iter().zip(&picks) {
-        let price = if id == "off" {
-            String::new()
-        } else {
-            price(app, id)
-        };
-        println!(
-            "    {:<10} {:<width$}   {}",
-            role.name,
-            id,
-            dim.apply_to(price)
-        );
+    for row in router_rows(app, &app.loaded.config.routing, "    ") {
+        println!("{row}");
     }
     println!(
         "  {}\n",

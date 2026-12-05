@@ -60,7 +60,7 @@ Run `omx init`, or `/router setup` in a chat, at any time to go through the rout
 | `omx memory show\|edit\|undo\|history\|export\|import` | Personal, professional and project memory, with every change versioned and undoable |
 | `omx github status\|login\|logout` | The GitHub sign-in omx uses for git |
 
-Commands inside the chat:
+Commands inside the chat. At a terminal, typing `/` opens a menu of them that narrows as you type (↑↓ to pick, Tab to complete, Enter to run). A status bar under the input shows the mode, the router (the model the chat is on is lit) and what the chat has cost.
 
 | Command | What it does |
 |---|---|
@@ -73,6 +73,7 @@ Commands inside the chat:
 | `/router setup` | Pick all three again |
 | `/new` | Start a new chat |
 | `/cost` | What this chat and this project cost, and what routing saved |
+| `/usage [project]` | Calls, tokens, cost and savings across all projects (or this one), like `omx usage` |
 | `/memory` | Show the memory the model is given |
 | `/help`, `/exit` | Show the commands, or leave (Ctrl-D also leaves) |
 

@@ -1,0 +1,803 @@
+//! The chat's input at a terminal: the text between two rules, a status bar
+//! under it, and a menu of / commands that opens on "/" and narrows as you
+//! type (↑↓ to pick, Tab to complete, Enter to run, Esc to close).
+//!
+//! The editing itself ([`State`]) is plain data, tested without a terminal;
+//! [`read`] draws it and feeds it keys in raw mode.
+
+use std::io::Write;
+use std::time::{Duration, Instant};
+
+use crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind, KeyModifiers,
+};
+use crossterm::terminal::{self, ClearType};
+use crossterm::{cursor, execute, queue};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+use crate::banner::{Colors, RUST};
+
+/// A / command, for the menu and /help.
+pub struct Command {
+    pub name: &'static str,
+    /// What goes after it ("[model]"), or "".
+    pub args: &'static str,
+    pub what: &'static str,
+}
+
+/// How a piece of the status bar is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tint {
+    Plain,
+    Dim,
+    Bold,
+    Teal,
+    Rust,
+    Yellow,
+    Red,
+}
+
+/// The status bar: pieces drawn in order, separated by dots. When the
+/// terminal is too narrow, pieces with the highest number go first (0 stays).
+pub type Status = Vec<(String, Tint, u8)>;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Input {
+    Line(String),
+    Exit,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Action {
+    Nothing,
+    Redraw,
+    Submit(String),
+    Exit,
+}
+
+pub const TEAL: (u8, u8, u8) = (32, 178, 160);
+const MENU_ROWS: usize = 8;
+const PLACEHOLDER: &str = "Ask anything · / for commands · ultrathink for the strong model";
+const RAINBOW: [(u8, u8, u8); 7] = [
+    (235, 95, 87),
+    (245, 145, 80),
+    (240, 200, 90),
+    (130, 200, 120),
+    (90, 175, 230),
+    (150, 130, 225),
+    (210, 120, 200),
+];
+/// A second Ctrl-C within this leaves.
+const CTRL_C_AGAIN: Duration = Duration::from_secs(3);
+
+pub struct State<'a> {
+    commands: &'a [Command],
+    history: &'a [String],
+    buf: Vec<char>,
+    cur: usize,
+    /// The highlighted row of the menu.
+    sel: usize,
+    /// Esc closed the menu; it opens again when the text changes.
+    menu_closed: bool,
+    /// Where ↑↓ are in `history`, and the text from before.
+    hist: Option<usize>,
+    draft: Vec<char>,
+    ctrl_c: Option<Instant>,
+}
+
+impl<'a> State<'a> {
+    pub fn new(commands: &'a [Command], history: &'a [String]) -> Self {
+        State {
+            commands,
+            history,
+            buf: Vec::new(),
+            cur: 0,
+            sel: 0,
+            menu_closed: false,
+            hist: None,
+            draft: Vec::new(),
+            ctrl_c: None,
+        }
+    }
+
+    fn text(&self) -> String {
+        self.buf.iter().collect()
+    }
+
+    /// The commands the text so far could be: names that start with it,
+    /// then names and descriptions that contain it.
+    fn matches(&self) -> Vec<&'a Command> {
+        if self.menu_closed || self.buf.first() != Some(&'/') || self.buf.contains(&'\n') {
+            return Vec::new();
+        }
+        let typed = self.text().to_lowercase();
+        let rest = &typed[1..];
+        let mut found: Vec<(u8, usize, &'a Command)> = self
+            .commands
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| {
+                let name = c.name.to_lowercase();
+                let rank = if name.starts_with(&typed) {
+                    0
+                } else if !rest.is_empty() && name.contains(rest) {
+                    1
+                } else if rest.len() >= 3 && c.what.to_lowercase().contains(rest) {
+                    2
+                } else {
+                    return None;
+                };
+                Some((rank, i, c))
+            })
+            .collect();
+        found.sort_by_key(|&(rank, i, _)| (rank, i));
+        found.into_iter().map(|(_, _, c)| c).collect()
+    }
+
+    fn edited(&mut self) {
+        self.sel = 0;
+        self.menu_closed = false;
+        self.hist = None;
+    }
+
+    fn insert(&mut self, s: &str) {
+        let s = s.replace("\r\n", "\n").replace('\r', "\n");
+        for ch in s.chars() {
+            if ch == '\n' || !ch.is_control() {
+                self.buf.insert(self.cur, if ch == '\t' { ' ' } else { ch });
+                self.cur += 1;
+            }
+        }
+        self.edited();
+    }
+
+    fn delete(&mut self, from: usize, to: usize) {
+        if from < to {
+            self.buf.drain(from..to);
+            self.cur = from;
+            self.edited();
+        }
+    }
+
+    fn word_start(&self) -> usize {
+        let mut i = self.cur;
+        while i > 0 && self.buf[i - 1].is_whitespace() {
+            i -= 1;
+        }
+        while i > 0 && !self.buf[i - 1].is_whitespace() {
+            i -= 1;
+        }
+        i
+    }
+
+    fn set_text(&mut self, chars: Vec<char>) {
+        self.buf = chars;
+        self.cur = self.buf.len();
+        self.sel = 0;
+        self.menu_closed = false;
+    }
+
+    fn history_back(&mut self) -> Action {
+        let i = match self.hist {
+            None if !self.history.is_empty() => {
+                self.draft = self.buf.clone();
+                self.history.len() - 1
+            }
+            Some(i) if i > 0 => i - 1,
+            _ => return Action::Nothing,
+        };
+        self.set_text(self.history[i].chars().collect());
+        self.hist = Some(i);
+        Action::Redraw
+    }
+
+    fn history_forward(&mut self) -> Action {
+        let Some(i) = self.hist else {
+            return Action::Nothing;
+        };
+        if i + 1 < self.history.len() {
+            self.set_text(self.history[i + 1].chars().collect());
+            self.hist = Some(i + 1);
+        } else {
+            let draft = std::mem::take(&mut self.draft);
+            self.set_text(draft);
+            self.hist = None;
+        }
+        Action::Redraw
+    }
+
+    fn apply(&mut self, ev: Event) -> Action {
+        let key = match ev {
+            Event::Key(k) if k.kind != KeyEventKind::Release => k,
+            Event::Paste(s) => {
+                self.ctrl_c = None;
+                self.insert(&s);
+                return Action::Redraw;
+            }
+            Event::Resize(..) => return Action::Redraw,
+            _ => return Action::Nothing,
+        };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let menu = self.matches();
+        if !(ctrl && key.code == KeyCode::Char('c')) {
+            self.ctrl_c = None;
+        }
+        match key.code {
+            KeyCode::Char(c) if ctrl => match c.to_ascii_lowercase() {
+                'c' => {
+                    if !self.buf.is_empty() {
+                        self.delete(0, self.buf.len());
+                    } else if self.ctrl_c.is_some_and(|t| t.elapsed() < CTRL_C_AGAIN) {
+                        return Action::Exit;
+                    } else {
+                        self.ctrl_c = Some(Instant::now());
+                    }
+                }
+                'd' if self.buf.is_empty() => return Action::Exit,
+                'd' => self.delete(self.cur, (self.cur + 1).min(self.buf.len())),
+                'a' => self.cur = 0,
+                'e' => self.cur = self.buf.len(),
+                'b' => self.cur = self.cur.saturating_sub(1),
+                'f' => self.cur = (self.cur + 1).min(self.buf.len()),
+                'u' => self.delete(0, self.cur),
+                'k' => self.delete(self.cur, self.buf.len()),
+                'w' => self.delete(self.word_start(), self.cur),
+                'j' => self.insert("\n"),
+                'p' => return self.history_back(),
+                'n' => return self.history_forward(),
+                _ => return Action::Nothing,
+            },
+            KeyCode::Char(c) if !alt => self.insert(&c.to_string()),
+            KeyCode::Enter if alt || shift => self.insert("\n"),
+            KeyCode::Enter => {
+                if self.cur > 0 && self.buf[self.cur - 1] == '\\' {
+                    self.buf[self.cur - 1] = '\n';
+                    return Action::Redraw;
+                }
+                if let Some(c) = menu.get(self.sel) {
+                    return Action::Submit(c.name.to_string());
+                }
+                let text = self.text();
+                if text.trim().is_empty() {
+                    return Action::Nothing;
+                }
+                return Action::Submit(text);
+            }
+            KeyCode::Tab => {
+                let Some(c) = menu.get(self.sel) else {
+                    return Action::Nothing;
+                };
+                let mut t = c.name.to_string();
+                if !c.args.is_empty() {
+                    t.push(' ');
+                }
+                self.set_text(t.chars().collect());
+            }
+            KeyCode::Esc if !menu.is_empty() => self.menu_closed = true,
+            KeyCode::Up if !menu.is_empty() => self.sel = (self.sel + menu.len() - 1) % menu.len(),
+            KeyCode::Down if !menu.is_empty() => self.sel = (self.sel + 1) % menu.len(),
+            KeyCode::Up => return self.history_back(),
+            KeyCode::Down => return self.history_forward(),
+            KeyCode::Left => self.cur = self.cur.saturating_sub(1),
+            KeyCode::Right => self.cur = (self.cur + 1).min(self.buf.len()),
+            KeyCode::Home => self.cur = 0,
+            KeyCode::End => self.cur = self.buf.len(),
+            KeyCode::Backspace if alt => self.delete(self.word_start(), self.cur),
+            KeyCode::Backspace => self.delete(self.cur.saturating_sub(1), self.cur),
+            KeyCode::Delete => self.delete(self.cur, (self.cur + 1).min(self.buf.len())),
+            _ => return Action::Nothing,
+        }
+        Action::Redraw
+    }
+
+    /// Colors for "ultrathink" wherever it is a word: a rainbow.
+    fn tints(&self) -> Vec<Option<(u8, u8, u8)>> {
+        let mut t = vec![None; self.buf.len()];
+        let word: Vec<char> = "ultrathink".chars().collect();
+        let n = word.len();
+        let mut i = 0;
+        while i + n <= self.buf.len() {
+            let fits = self.buf[i..i + n]
+                .iter()
+                .zip(&word)
+                .all(|(a, b)| a.to_ascii_lowercase() == *b);
+            let before = i == 0 || !self.buf[i - 1].is_alphanumeric();
+            let after = i + n == self.buf.len() || !self.buf[i + n].is_alphanumeric();
+            if fits && before && after {
+                for (k, slot) in t[i..i + n].iter_mut().enumerate() {
+                    *slot = Some(RAINBOW[k % RAINBOW.len()]);
+                }
+                i += n;
+            } else {
+                i += 1;
+            }
+        }
+        t
+    }
+
+    /// The text cut into rows that fit `width` (after the two-column
+    /// prompt), and where the cursor is: (row, column).
+    fn rows(&self, width: usize) -> (Vec<Vec<usize>>, (usize, usize)) {
+        let max = width.saturating_sub(1).max(4);
+        let mut rows: Vec<Vec<usize>> = vec![Vec::new()];
+        let mut col = 2;
+        let mut at = None;
+        for (i, &ch) in self.buf.iter().enumerate() {
+            if ch == '\n' {
+                if i == self.cur {
+                    at = Some((rows.len() - 1, col));
+                }
+                rows.push(Vec::new());
+                col = 2;
+                continue;
+            }
+            let w = ch.width().unwrap_or(0);
+            if col + w > max {
+                rows.push(Vec::new());
+                col = 2;
+            }
+            if i == self.cur {
+                at = Some((rows.len() - 1, col));
+            }
+            rows.last_mut().expect("a row").push(i);
+            col += w;
+        }
+        let at = at.unwrap_or_else(|| {
+            if col >= max {
+                rows.push(Vec::new());
+                (rows.len() - 1, 2)
+            } else {
+                (rows.len() - 1, col)
+            }
+        });
+        (rows, at)
+    }
+
+    /// The lines to draw and where the cursor goes in them.
+    fn frame(&self, width: usize, status: &Status, colors: Colors) -> (Vec<String>, usize, usize) {
+        let max = width.saturating_sub(1).max(4);
+        let p = Painter(colors);
+        let rule = p.tint(Tint::Dim, &"─".repeat(max));
+        let mut lines = vec![rule.clone()];
+        let (rows, (crow, ccol)) = self.rows(width);
+        let tints = self.tints();
+        for (r, row) in rows.iter().enumerate() {
+            let mut line = if r == 0 {
+                p.rgb(TEAL, true, "> ")
+            } else {
+                "  ".to_string()
+            };
+            for &i in row {
+                let ch = self.buf[i].to_string();
+                match tints[i] {
+                    Some(rgb) => line.push_str(&p.rgb(rgb, true, &ch)),
+                    None => line.push_str(&ch),
+                }
+            }
+            if self.buf.is_empty() {
+                line.push_str(&p.tint(Tint::Dim, &fit(PLACEHOLDER, max - 2)));
+            }
+            lines.push(line);
+        }
+        lines.push(rule);
+        let menu = self.matches();
+        if !menu.is_empty() {
+            let start = self.sel.saturating_sub(MENU_ROWS - 1);
+            let shown = &menu[start..menu.len().min(start + MENU_ROWS)];
+            let name_w = shown.iter().map(|c| label(c).width()).max().unwrap_or(0);
+            for (k, c) in shown.iter().enumerate() {
+                let picked = start + k == self.sel;
+                let name = format!("{:<name_w$}", label(c));
+                let what = fit(c.what, max.saturating_sub(name_w + 6));
+                lines.push(if picked {
+                    format!(
+                        "{} {}  {}",
+                        p.rgb(TEAL, true, "❯"),
+                        p.rgb(TEAL, true, &name),
+                        p.rgb(TEAL, false, &what)
+                    )
+                } else {
+                    format!("  {}  {}", name, p.tint(Tint::Dim, &what))
+                });
+            }
+        } else if self.ctrl_c.is_some() {
+            lines.push(p.tint(Tint::Dim, "  Press Ctrl-C again to leave"));
+        } else {
+            lines.push(status_line(status, max, &p));
+        }
+        (lines, 1 + crow, ccol)
+    }
+}
+
+fn label(c: &Command) -> String {
+    if c.args.is_empty() {
+        c.name.to_string()
+    } else {
+        format!("{} {}", c.name, c.args)
+    }
+}
+
+/// `s` cut to `cols` columns, with an ellipsis when cut.
+fn fit(s: &str, cols: usize) -> String {
+    if s.width() <= cols {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    let mut w = 0;
+    for ch in s.chars() {
+        let cw = ch.width().unwrap_or(0);
+        if w + cw + 1 > cols {
+            break;
+        }
+        out.push(ch);
+        w += cw;
+    }
+    out.push('…');
+    out
+}
+
+fn status_line(status: &Status, max: usize, p: &Painter) -> String {
+    let sep = " · ";
+    let mut kept: Vec<&(String, Tint, u8)> = status.iter().collect();
+    let width = |k: &[&(String, Tint, u8)]| {
+        2 + k.iter().map(|(t, ..)| t.width()).sum::<usize>()
+            + sep.width() * k.len().saturating_sub(1)
+    };
+    while width(&kept) > max {
+        let Some(i) = (0..kept.len())
+            .filter(|&i| kept[i].2 > 0)
+            .max_by_key(|&i| (kept[i].2, i))
+        else {
+            break;
+        };
+        kept.remove(i);
+    }
+    let mut line = String::from("  ");
+    let mut used = 2;
+    for (i, (text, tint, _)) in kept.iter().enumerate() {
+        let extra = if i == 0 { 0 } else { sep.width() };
+        if used + extra >= max {
+            break;
+        }
+        let text = fit(text, max - used - extra);
+        if i > 0 {
+            line.push_str(&p.tint(Tint::Dim, sep));
+        }
+        used += extra + text.width();
+        line.push_str(&p.tint(*tint, &text));
+    }
+    line
+}
+
+struct Painter(Colors);
+
+impl Painter {
+    fn rgb(&self, rgb: (u8, u8, u8), bold: bool, s: &str) -> String {
+        if self.0 == Colors::None {
+            return s.to_string();
+        }
+        let b = if bold { "\x1b[1m" } else { "" };
+        format!("{b}{}{s}\x1b[0m", self.0.fg(rgb))
+    }
+
+    fn tint(&self, tint: Tint, s: &str) -> String {
+        if self.0 == Colors::None {
+            return s.to_string();
+        }
+        match tint {
+            Tint::Plain => s.to_string(),
+            Tint::Dim => format!("\x1b[2m{s}\x1b[0m"),
+            Tint::Bold => format!("\x1b[1m{s}\x1b[0m"),
+            Tint::Teal => self.rgb(TEAL, false, s),
+            Tint::Rust => self.rgb(RUST, false, s),
+            Tint::Yellow => format!("\x1b[33m{s}\x1b[0m"),
+            Tint::Red => format!("\x1b[31m{s}\x1b[0m"),
+        }
+    }
+}
+
+/// Raw mode and bracketed paste while the input is open.
+struct Raw;
+
+impl Raw {
+    fn on() -> std::io::Result<Self> {
+        terminal::enable_raw_mode()?;
+        let _ = execute!(std::io::stdout(), EnableBracketedPaste);
+        Ok(Raw)
+    }
+}
+
+impl Drop for Raw {
+    fn drop(&mut self) {
+        let _ = execute!(std::io::stdout(), DisableBracketedPaste);
+        let _ = terminal::disable_raw_mode();
+    }
+}
+
+/// Draws the frame; `drawn` is the cursor's row in the last frame, so the
+/// next one starts at the same place.
+fn draw(
+    out: &mut impl Write,
+    state: &State,
+    status: &Status,
+    colors: Colors,
+    drawn: &mut usize,
+) -> std::io::Result<()> {
+    let width = terminal::size().map(|(w, _)| w as usize).unwrap_or(80);
+    let (lines, row, col) = state.frame(width.max(20), status, colors);
+    erase(out, *drawn)?;
+    for (i, l) in lines.iter().enumerate() {
+        if i > 0 {
+            out.write_all(b"\r\n")?;
+        }
+        out.write_all(l.as_bytes())?;
+    }
+    let up = lines.len() - 1 - row;
+    if up > 0 {
+        queue!(out, cursor::MoveUp(up as u16))?;
+    }
+    queue!(out, cursor::MoveToColumn(col as u16))?;
+    out.flush()?;
+    *drawn = row;
+    Ok(())
+}
+
+fn erase(out: &mut impl Write, drawn: usize) -> std::io::Result<()> {
+    queue!(out, cursor::MoveToColumn(0))?;
+    if drawn > 0 {
+        queue!(out, cursor::MoveUp(drawn as u16))?;
+    }
+    queue!(out, terminal::Clear(ClearType::FromCursorDown))
+}
+
+/// Read one message (or /command). The input area is replaced by the
+/// message once it is sent.
+pub fn read(state: &mut State, status: &Status) -> std::io::Result<Input> {
+    let colors = Colors::detect();
+    let mut out = std::io::stdout();
+    let _raw = Raw::on()?;
+    let mut drawn = 0;
+    draw(&mut out, state, status, colors, &mut drawn)?;
+    loop {
+        match state.apply(event::read()?) {
+            Action::Nothing => {}
+            Action::Redraw => draw(&mut out, state, status, colors, &mut drawn)?,
+            Action::Submit(text) => {
+                erase(&mut out, drawn)?;
+                let p = Painter(colors);
+                let shown = text.replace('\n', "\r\n  ");
+                write!(
+                    out,
+                    "{}{}\r\n",
+                    p.rgb(TEAL, true, "> "),
+                    p.tint(Tint::Bold, &shown)
+                )?;
+                out.flush()?;
+                return Ok(Input::Line(text));
+            }
+            Action::Exit => {
+                erase(&mut out, drawn)?;
+                out.flush()?;
+                return Ok(Input::Exit);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyEvent;
+
+    const CMDS: &[Command] = &[
+        Command {
+            name: "/help",
+            args: "",
+            what: "show the commands",
+        },
+        Command {
+            name: "/router",
+            args: "",
+            what: "show the models",
+        },
+        Command {
+            name: "/router simple",
+            args: "[model]",
+            what: "change the Simple model",
+        },
+        Command {
+            name: "/cost",
+            args: "",
+            what: "what this chat cost",
+        },
+        Command {
+            name: "/usage",
+            args: "",
+            what: "calls, tokens and cost across omx",
+        },
+    ];
+
+    fn key(code: KeyCode) -> Event {
+        Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    fn ctrl(c: char) -> Event {
+        Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
+    }
+
+    fn typed<'a>(s: &mut State<'a>, text: &str) {
+        for c in text.chars() {
+            s.apply(key(KeyCode::Char(c)));
+        }
+    }
+
+    fn names(s: &State) -> Vec<&'static str> {
+        s.matches().iter().map(|c| c.name).collect()
+    }
+
+    #[test]
+    fn slash_opens_a_menu_that_narrows_as_you_type() {
+        let mut s = State::new(CMDS, &[]);
+        assert!(names(&s).is_empty());
+        typed(&mut s, "/");
+        assert_eq!(names(&s).len(), CMDS.len());
+        typed(&mut s, "co");
+        assert_eq!(names(&s), ["/cost"]);
+        typed(&mut s, "st x");
+        assert!(names(&s).is_empty(), "arguments close the menu");
+        // a name that has it, then a description that has it
+        let mut s = State::new(CMDS, &[]);
+        typed(&mut s, "/tok");
+        assert_eq!(names(&s), ["/usage"]);
+        let mut s = State::new(CMDS, &[]);
+        typed(&mut s, "/mod");
+        assert_eq!(names(&s), ["/router", "/router simple"]);
+        let mut s = State::new(CMDS, &[]);
+        typed(&mut s, "/router s");
+        assert_eq!(names(&s), ["/router simple"]);
+        // plain messages never open it
+        let mut s = State::new(CMDS, &[]);
+        typed(&mut s, "hello /cost");
+        assert!(names(&s).is_empty());
+    }
+
+    #[test]
+    fn enter_runs_the_picked_command_and_tab_completes_it() {
+        let mut s = State::new(CMDS, &[]);
+        typed(&mut s, "/ro");
+        s.apply(key(KeyCode::Down));
+        assert_eq!(
+            s.apply(key(KeyCode::Enter)),
+            Action::Submit("/router simple".into())
+        );
+        let mut s = State::new(CMDS, &[]);
+        typed(&mut s, "/rou");
+        s.apply(key(KeyCode::Up)); // wraps to the last match
+        s.apply(key(KeyCode::Tab));
+        assert_eq!(s.text(), "/router simple ");
+        typed(&mut s, "openai/gpt-5-mini");
+        assert_eq!(
+            s.apply(key(KeyCode::Enter)),
+            Action::Submit("/router simple openai/gpt-5-mini".into())
+        );
+        // Esc closes the menu, so Enter sends the text as typed
+        let mut s = State::new(CMDS, &[]);
+        typed(&mut s, "/co");
+        s.apply(key(KeyCode::Esc));
+        assert!(names(&s).is_empty());
+        assert_eq!(s.apply(key(KeyCode::Enter)), Action::Submit("/co".into()));
+    }
+
+    #[test]
+    fn editing_keys() {
+        let mut s = State::new(CMDS, &[]);
+        assert_eq!(s.apply(key(KeyCode::Enter)), Action::Nothing);
+        typed(&mut s, "fix the bug");
+        s.apply(ctrl('w'));
+        assert_eq!(s.text(), "fix the ");
+        s.apply(key(KeyCode::Home));
+        typed(&mut s, "please ");
+        assert_eq!(s.text(), "please fix the ");
+        s.apply(ctrl('e'));
+        typed(&mut s, "now\\");
+        s.apply(key(KeyCode::Enter)); // a backslash before Enter makes a new line
+        typed(&mut s, "ok");
+        assert_eq!(s.text(), "please fix the now\nok");
+        s.apply(Event::Paste("a\r\nb".into()));
+        assert_eq!(s.text(), "please fix the now\noka\nb");
+        s.apply(ctrl('u'));
+        assert_eq!(s.text(), "");
+    }
+
+    #[test]
+    fn ctrl_c_clears_then_leaves_and_ctrl_d_leaves() {
+        let mut s = State::new(CMDS, &[]);
+        typed(&mut s, "abc");
+        assert_eq!(s.apply(ctrl('c')), Action::Redraw);
+        assert_eq!(s.text(), "");
+        assert_eq!(s.apply(ctrl('c')), Action::Redraw);
+        assert!(s.ctrl_c.is_some(), "the hint shows");
+        assert_eq!(s.apply(ctrl('c')), Action::Exit);
+        let mut s = State::new(CMDS, &[]);
+        assert_eq!(s.apply(ctrl('d')), Action::Exit);
+    }
+
+    #[test]
+    fn up_and_down_walk_the_history() {
+        let h = vec!["first".to_string(), "second".to_string()];
+        let mut s = State::new(CMDS, &h);
+        typed(&mut s, "draft");
+        s.apply(key(KeyCode::Up));
+        assert_eq!(s.text(), "second");
+        s.apply(key(KeyCode::Up));
+        assert_eq!(s.text(), "first");
+        s.apply(key(KeyCode::Up));
+        assert_eq!(s.text(), "first");
+        s.apply(key(KeyCode::Down));
+        s.apply(key(KeyCode::Down));
+        assert_eq!(s.text(), "draft");
+    }
+
+    #[test]
+    fn long_and_wide_text_wraps_and_the_cursor_follows() {
+        let mut s = State::new(CMDS, &[]);
+        // width 12: 11 usable columns, 2 for the prompt, so 9 per row
+        typed(&mut s, "abcdefghijk");
+        let (rows, at) = s.rows(12);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].len(), 9);
+        assert_eq!(at, (1, 4));
+        let mut s = State::new(CMDS, &[]);
+        typed(&mut s, "日本語日本語"); // two columns each
+        let (rows, at) = s.rows(12);
+        assert_eq!(rows[0].len(), 4);
+        assert_eq!(at, (1, 6));
+        s.apply(key(KeyCode::Home));
+        assert_eq!(s.rows(12).1, (0, 2));
+    }
+
+    #[test]
+    fn frames_have_rules_a_status_bar_and_a_rainbow_ultrathink() {
+        let mut s = State::new(CMDS, &[]);
+        let status: Status = vec![
+            ("supervised".into(), Tint::Teal, 0),
+            ("a long piece that goes first".into(), Tint::Dim, 2),
+            ("auto".into(), Tint::Plain, 0),
+            ("$0.0030".into(), Tint::Dim, 1),
+        ];
+        let (lines, row, col) = s.frame(40, &status, Colors::None);
+        assert_eq!(lines.len(), 4);
+        assert!(lines[0].starts_with('─'));
+        assert!(lines[1].starts_with("> Ask anything"));
+        assert_eq!(lines[3], "  supervised · auto · $0.0030");
+        let (lines, ..) = s.frame(24, &status, Colors::None);
+        assert_eq!(lines[3], "  supervised · auto");
+        let (lines, ..) = s.frame(80, &status, Colors::None);
+        assert_eq!(
+            lines[3],
+            "  supervised · a long piece that goes first · auto · $0.0030"
+        );
+        assert_eq!((row, col), (1, 2));
+        typed(&mut s, "ultrathink now");
+        assert_eq!(
+            s.tints().iter().filter(|t| t.is_some()).count(),
+            "ultrathink".len()
+        );
+        typed(&mut s, " ultrathinking");
+        assert_eq!(s.tints().iter().filter(|t| t.is_some()).count(), 10);
+        let (lines, ..) = s.frame(80, &status, Colors::TrueColor);
+        assert!(
+            lines[1].contains("\x1b[1m\x1b[38;2;235;95;87mu"),
+            "{}",
+            lines[1]
+        );
+        let mut s = State::new(CMDS, &[]);
+        typed(&mut s, "/");
+        let (lines, ..) = s.frame(60, &status, Colors::None);
+        assert_eq!(lines.len(), 3 + CMDS.len());
+        assert!(lines[3].starts_with("❯ /help "), "{}", lines[3]);
+        assert!(lines[5].contains("/router simple [model]"), "{}", lines[5]);
+    }
+}

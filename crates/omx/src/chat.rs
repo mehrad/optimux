@@ -1,9 +1,8 @@
 //! `omx`: the chat in the current project. A plain streaming line UI for
 //! now (ratatui comes later).
 //!
-//! In-chat commands: /simple, /complex (pin the tier, optionally with a
-//! message), /model <id> | auto, /router (change the router's models),
-//! /conductor, /new, /cost, /memory, /help, /exit.
+//! In-chat commands: see [`COMMANDS`]. At a terminal the input is
+//! [`crate::editor`]: a / menu and a status bar with the mode and router.
 
 use std::io::{BufRead, IsTerminal, Write};
 
@@ -19,20 +18,108 @@ use omx_core::tools::{Answer, Ask, Event, LimitChoice, ToolEnv, Ui, bash};
 use omx_core::{memory, usage};
 
 use crate::app::App;
+use crate::editor::{self, Command, Status, Tint};
 
-const HELP: &str = "\
-/simple [msg]   pin the cheap model for this chat      /complex [msg]  pin the strong model
-/model <id>     send every message to one model        /model auto     route again
-/new            start a new chat                       /cost           what this chat and project cost
-/memory         show the memory sent to the model      /exit           leave (Ctrl-D works too)
+/// The / commands, for the menu and /help.
+pub const COMMANDS: &[Command] = &[
+    Command {
+        name: "/help",
+        args: "",
+        what: "show the commands",
+    },
+    Command {
+        name: "/router",
+        args: "",
+        what: "show the Conductor, Simple and Complex models",
+    },
+    Command {
+        name: "/router conductor",
+        args: "[model|off]",
+        what: "change the Conductor: a menu, or the model given",
+    },
+    Command {
+        name: "/router simple",
+        args: "[model]",
+        what: "change the Simple model",
+    },
+    Command {
+        name: "/router complex",
+        args: "[model]",
+        what: "change the Complex model",
+    },
+    Command {
+        name: "/router setup",
+        args: "",
+        what: "pick all three models again",
+    },
+    Command {
+        name: "/conductor",
+        args: "[model|off]",
+        what: "the same as /router conductor",
+    },
+    Command {
+        name: "/simple",
+        args: "[message]",
+        what: "pin this chat to the Simple model",
+    },
+    Command {
+        name: "/complex",
+        args: "[message]",
+        what: "pin this chat to the Complex model",
+    },
+    Command {
+        name: "/model",
+        args: "<model>",
+        what: "send every message to one model",
+    },
+    Command {
+        name: "/model auto",
+        args: "",
+        what: "route each message again",
+    },
+    Command {
+        name: "/cost",
+        args: "",
+        what: "what this chat and this project cost",
+    },
+    Command {
+        name: "/usage",
+        args: "[project]",
+        what: "calls, tokens, cost and savings across all projects",
+    },
+    Command {
+        name: "/memory",
+        args: "",
+        what: "show the memory sent to the model",
+    },
+    Command {
+        name: "/new",
+        args: "",
+        what: "start a new chat",
+    },
+    Command {
+        name: "/exit",
+        args: "",
+        what: "leave omx (Ctrl-D works too)",
+    },
+];
 
-Router (saved for every chat):
-/router                       show the Conductor, Simple and Complex models
-/router conductor [model]     change one role: a menu, or the model id given
-/router simple [model]        (e.g. /router simple openai/gpt-5-mini)
-/router complex [model]
-/conductor [model|off]        the same as /router conductor
-/router setup                 pick all three again";
+fn help() -> String {
+    let mut s = String::new();
+    for c in COMMANDS {
+        let name = if c.args.is_empty() {
+            c.name.to_string()
+        } else {
+            format!("{} {}", c.name, c.args)
+        };
+        s.push_str(&format!("{name:<30}{}\n", c.what));
+    }
+    s.push_str(&format!(
+        "{:<30}{}",
+        "ultrathink (in a message)", "send that message to the Complex model, thinking hard"
+    ));
+    s
+}
 
 /// Styles, off when stdout isn't a terminal or NO_COLOR is set.
 struct Style {
@@ -274,6 +361,134 @@ impl Ui for TerminalUi {
     }
 }
 
+/// Savings against the reference model, said plainly; None before any call.
+fn savings_line(
+    app: &App,
+    config: &omx_core::config::Config,
+    entries: &[usage::Entry],
+) -> Option<String> {
+    let s = usage::savings(config, entries);
+    let refs: Vec<&str> = s.reference_models.keys().map(String::as_str).collect();
+    let left_out = if s.not_measured_calls > 0 {
+        format!(" ({} calls left out: no known price)", s.not_measured_calls)
+    } else {
+        String::new()
+    };
+    if s.total.calls > 0 {
+        let saved = s.total.saved();
+        let vs = refs.join(", ");
+        Some(if saved >= 0.0 {
+            format!("Saved ${saved:.4} compared with sending everything to {vs}{left_out}")
+        } else {
+            format!(
+                "Spent ${:.4} more than sending everything to {vs} would have{left_out}",
+                -saved
+            )
+        })
+    } else if s.not_measured_calls > 0 {
+        Some(format!(
+            "Savings aren't measured: {} has no known price. Set input_cost_per_mtok and \
+             output_cost_per_mtok for it in {}.",
+            config.routing.complex,
+            app.loaded.paths.config().display()
+        ))
+    } else {
+        None
+    }
+}
+
+fn short_model(id: &str) -> &str {
+    id.split_once('/').map(|(_, m)| m).unwrap_or(id)
+}
+
+fn mode_what(a: omx_core::config::Autonomy) -> &'static str {
+    use omx_core::config::Autonomy::*;
+    match a {
+        Supervised => "every command and file change asks first",
+        Checkpointed => "ordinary commands and edits go ahead; git history and rewrites ask",
+        Autonomous => "only the hard limits ask",
+    }
+}
+
+/// The status bar under the input: mode, router (the chat's tier lit),
+/// what this chat cost, and the / hint.
+fn status_bar(
+    config: &omx_core::config::Config,
+    session: &Session,
+    cost: f64,
+    unpriced: bool,
+) -> Status {
+    use omx_core::config::Autonomy;
+    use omx_core::router::Tier;
+    let autonomy = config.settings.autonomy;
+    let mode_tint = match autonomy {
+        Autonomy::Supervised => Tint::Teal,
+        Autonomy::Checkpointed => Tint::Yellow,
+        Autonomy::Autonomous => Tint::Red,
+    };
+    // the last number: which goes first when the terminal is narrow
+    let mut s: Status = vec![(format!("● {}", autonomy.as_str()), mode_tint, 0)];
+    let r = &config.routing;
+    let model_of = |t: Tier| match t {
+        Tier::Simple => r.simple.as_str(),
+        Tier::Complex => r.complex.as_str(),
+    };
+    if let Some(m) = &session.model_override {
+        s.push((format!("every message → {}", short_model(m)), Tint::Rust, 0));
+    } else if session.pinned {
+        let t = session.tier.unwrap_or(Tier::Simple);
+        s.push((
+            format!("pinned to {} {}", t.as_str(), short_model(model_of(t))),
+            Tint::Rust,
+            0,
+        ));
+    } else {
+        s.push((
+            if r.conductor_off() {
+                "conductor off".to_string()
+            } else {
+                format!("conductor {}", short_model(&r.conductor))
+            },
+            Tint::Dim,
+            3,
+        ));
+        for t in [Tier::Simple, Tier::Complex] {
+            let lit = match (session.tier == Some(t), t) {
+                (false, _) => Tint::Plain,
+                (true, Tier::Simple) => Tint::Teal,
+                (true, Tier::Complex) => Tint::Rust,
+            };
+            s.push((
+                format!("{} {}", t.as_str(), short_model(model_of(t))),
+                lit,
+                0,
+            ));
+        }
+    }
+    s.push((
+        format!("chat ${cost:.4}{}", if unpriced { "+" } else { "" }),
+        Tint::Dim,
+        2,
+    ));
+    s.push(("/ for commands".into(), Tint::Dim, 4));
+    s
+}
+
+/// What this chat has cost so far, and whether a call had no known price.
+fn chat_cost(app: &App, project: &str, session: &str, since: f64) -> (f64, bool) {
+    let entries = usage::read_entries(&app.store, Some(project), since).unwrap_or_default();
+    let mine = entries.iter().filter(|e| e.session == session);
+    let mut cost = 0.0;
+    let mut unpriced = false;
+    for e in mine {
+        match e.cost {
+            Some(c) => cost += c,
+            None => unpriced = true,
+        }
+    }
+    (cost, unpriced)
+}
+
 /// What a chat needs from the config and keys; rebuilt when /router
 /// changes them.
 fn runtime(
@@ -295,9 +510,10 @@ fn cost_line(label: &str, entries: &[usage::Entry]) -> String {
         .iter()
         .map(|e| e.usage.prompt_tokens + e.usage.completion_tokens)
         .sum();
+    let n = entries.len();
     let mut s = format!(
-        "{label}: ${cost:.4} over {} calls, {tokens} tokens",
-        entries.len()
+        "{label}: ${cost:.4} over {n} call{}, {tokens} tokens",
+        if n == 1 { "" } else { "s" }
     );
     if unknown > 0 {
         s.push_str(&format!(" ({unknown} without a known price)"));
@@ -306,7 +522,8 @@ fn cost_line(label: &str, entries: &[usage::Entry]) -> String {
 }
 
 pub async fn run(app: &mut App) -> Result<()> {
-    crate::setup::ensure_setup(app)?;
+    let fresh = crate::setup::ensure_setup(app)?;
+    let tty = crate::wizard::available();
     let (mut config, ignored) = app.effective_config()?;
     let style = Style::new();
     for i in &ignored {
@@ -333,24 +550,74 @@ pub async fn run(app: &mut App) -> Result<()> {
     let mut ui = TerminalUi::new();
     let mut session = Session::new(tiers::new_id("s"));
 
-    println!(
-        "{} {} {}",
-        style.bold("omx"),
-        style.dim(&format!("· {} ({})", project.name, project.root.display())),
-        style.dim(&format!(
-            "· {} / {} / {} · {}",
-            config.routing.conductor,
-            config.routing.simple,
-            config.routing.complex,
-            config.settings.autonomy.as_str()
-        ))
-    );
-    println!("{}", style.dim("Type /help for commands, /exit to leave."));
-    loop {
-        let Some(line) = ui.ask(&style.bold("> ")) else {
-            println!();
-            break;
+    if tty {
+        if !fresh {
+            crate::banner::print(crate::banner::Colors::detect());
+            for row in crate::wizard::router_rows(app, &config.routing, "  ") {
+                println!("{row}");
+            }
+        }
+        let teal = console::Style::new().color256(37);
+        let home = std::env::var("HOME").unwrap_or_default();
+        let root = project.root.display().to_string();
+        let root = match root.strip_prefix(&home) {
+            Some(rest) if !home.is_empty() => format!("~{rest}"),
+            _ => root,
         };
+        println!(
+            "  {} {}   {}",
+            teal.apply_to(format!("{:<10}", "Project")),
+            project.name,
+            style.dim(&root)
+        );
+        println!(
+            "  {} {}   {}",
+            teal.apply_to(format!("{:<10}", "Mode")),
+            config.settings.autonomy.as_str(),
+            style.dim(mode_what(config.settings.autonomy))
+        );
+        println!(
+            "\n  {}",
+            style.dim("/ for commands · ultrathink sends a message to Complex · Ctrl-D leaves")
+        );
+    } else {
+        println!(
+            "{} {} {}",
+            style.bold("omx"),
+            style.dim(&format!("· {} ({})", project.name, project.root.display())),
+            style.dim(&format!(
+                "· {} / {} / {} · {}",
+                config.routing.conductor,
+                config.routing.simple,
+                config.routing.complex,
+                config.settings.autonomy.as_str()
+            ))
+        );
+        println!("{}", style.dim("Type /help for commands, /exit to leave."));
+    }
+    let started = omx_core::store::now();
+    let mut history: Vec<String> = Vec::new();
+    loop {
+        let line = if tty {
+            ui.newline();
+            println!();
+            let (cost, unpriced) = chat_cost(app, &project.key, &session.id, started);
+            let status = status_bar(&config, &session, cost, unpriced);
+            let mut state = editor::State::new(COMMANDS, &history);
+            match editor::read(&mut state, &status)? {
+                editor::Input::Line(l) => l,
+                editor::Input::Exit => break,
+            }
+        } else {
+            let Some(line) = ui.ask(&style.bold("> ")) else {
+                println!();
+                break;
+            };
+            line
+        };
+        if tty && !line.trim().is_empty() && history.last() != Some(&line) {
+            history.push(line.clone());
+        }
         let line = line.trim().to_string();
         if line.is_empty() {
             continue;
@@ -362,7 +629,11 @@ pub async fn run(app: &mut App) -> Result<()> {
         match cmd {
             "/exit" | "/quit" => break,
             "/help" => {
-                println!("{HELP}");
+                println!("{}", help());
+                continue;
+            }
+            "/usage" => {
+                crate::usage_cmd::run(app, arg == "project")?;
                 continue;
             }
             "/new" => {
@@ -484,13 +755,8 @@ pub async fn run(app: &mut App) -> Result<()> {
                     .collect();
                 println!("{}", cost_line("This chat", &chat));
                 println!("{}", cost_line(&format!("Project {}", project.name), &all));
-                let s = usage::savings(&config, &all);
-                if s.total.calls > 0 {
-                    println!(
-                        "Saved vs. {} for everything: ${:.4}",
-                        config.routing.complex,
-                        s.total.saved()
-                    );
+                if let Some(line) = savings_line(app, &config, &all) {
+                    println!("{line}");
                 }
                 continue;
             }

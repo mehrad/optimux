@@ -241,6 +241,9 @@ pub fn ensure_setup(app: &mut App) -> Result<bool> {
                     report.copied.len()
                 );
                 if routing_ready(&app.loaded.config) {
+                    if tty {
+                        crate::wizard::print_router(app);
+                    }
                     return Ok(true);
                 }
             }
