@@ -2,8 +2,9 @@
 //! model, the agent loop, memory, usage and cost. No UI: the `omx` crate
 //! drives it.
 //!
-//! The Python backend in `optimux_backend/` is the reference implementation;
-//! each module says which Python file it ports.
+//! It started as a port of Optimux's Python backend
+//! (<https://github.com/optiware-ai/optimux>, `optimux_backend/`); each module
+//! says which Python file it came from.
 
 pub mod agent;
 pub mod config;
