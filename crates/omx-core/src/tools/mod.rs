@@ -172,6 +172,8 @@ pub struct ToolEnv<'a> {
     pub project: &'a Project,
     pub omx_home: &'a Path,
     pub autonomy: Autonomy,
+    /// Commands that only read go ahead without asking (settings.auto_read).
+    pub auto_read: bool,
     /// Environment for commands (see [`bash::command_env`]).
     pub command_env: &'a [(String, String)],
     pub command_timeout: u32,
@@ -262,7 +264,9 @@ pub async fn dispatch(
 async fn run_command(env: &ToolEnv<'_>, ui: &mut dyn Ui, command: &str) -> String {
     let outside = autonomy::paths_outside_scope(command, &env.project.root);
     let (ask, why) = autonomy::decide(env.autonomy, autonomy::Action::Command, command, &outside);
+    let reads = env.auto_read && outside.is_empty() && autonomy::is_read_only(command);
     if ask
+        && !reads
         && let Answer::Reject(reason) = ui
             .approve(Ask::Command {
                 command,

@@ -71,6 +71,8 @@ Commands inside the chat. At a terminal, typing `/` opens a menu of them that na
 | `/simple [msg]`, `/complex [msg]` | Pin this chat to the cheap or the strong model |
 | `ultrathink` in a message | Send that message to the Complex model, thinking as hard as it can |
 | `/model <id>`, `/model auto` | Send every message to one model, or go back to routing |
+| `/mode [supervised\|checkpointed\|auto]` | Show or change how much runs without asking (saved) |
+| `/mode reads on\|off` | Let read-only commands (`ls`, `cat`, `head`, `grep`, `find`, `git status`…) go ahead without asking (on by default) |
 | `/router` | Show the Conductor, Simple and Complex models |
 | `/router conductor\|simple\|complex [model]` | Change one of them, from a menu or by id (saved for every chat; signs in to a new provider) |
 | `/conductor [model\|off]` | The same as `/router conductor` |
@@ -86,8 +88,9 @@ Commands inside the chat. At a terminal, typing `/` opens a menu of them that na
 When you send a task, the chat names the agent that took it (`Agent #2 (complex, claude-sonnet-5-5) works on it in the background`) and is ready for your next message at once. You can start more agents, or ask how one is going: the chat model sees every agent's task, status and report.
 
 - **Panel:** the agents at work show above the input, one line each, with the last command or file they touched and how long they have run.
-- **Questions:** an agent that needs your OK waits for you. Its command or diff shows above the input, which becomes the answer row: `y` to allow, `n` to refuse, or `n <why>` to refuse and tell it why. Esc puts the question aside, and Enter on an empty line brings it back. A question takes the input only when you aren't typing, and anything that isn't an answer is sent as a normal message, so a message typed just as a question appears never becomes an answer.
-- **Reports:** when an agent finishes, its report prints in the chat under a line with its tier, outcome, steps, cost and time.
+- **Steps:** each agent's plan and steps print as they happen, one short line each: `#1 ● Read README.md · 100 lines`, `#1 ● Find *.gd in scripts · 20 lines`, `#1 ✗ Run cargo test · exit 101`, `#1 ✎ edit src/a.rs (+3 −1)`.
+- **Questions:** an agent that needs your OK waits for you. Its command or diff shows above the input, which becomes the answer row: `y` to allow, `a` to allow it and the rest of that agent's task (the hard limits still ask), `n` to refuse, or `n <why>` to refuse and tell it why. Esc puts the question aside, and Enter on an empty line brings it back. A question takes the input only when you aren't typing, and anything that isn't an answer is sent as a normal message, so a message typed just as a question appears never becomes an answer.
+- **Reports:** when an agent finishes, its report prints in a frame under a line with its tier, outcome, steps, cost and time. Its Markdown is drawn: headings, bullets, code blocks, and tables with box lines.
 - **Leaving:** if agents are still at work, Ctrl-D and `/exit` ask before stopping them.
 
 With scripted input, or with `background_agents = false` under `[settings]`, every request runs in the chat, one at a time, as before.
@@ -108,6 +111,7 @@ complex   = "anthropic/claude-sonnet-5-5"
 
 [settings]
 autonomy = "supervised"        # supervised | checkpointed | autonomous
+auto_read = true               # read-only commands go ahead without asking
 max_steps_simple = 8
 max_steps_complex = 25
 confirm_auto_escalate = true   # ask before a stuck request moves to Complex

@@ -83,11 +83,27 @@ pub enum Autonomy {
 }
 
 impl Autonomy {
+    pub const ALL: [Autonomy; 3] = [
+        Autonomy::Supervised,
+        Autonomy::Checkpointed,
+        Autonomy::Autonomous,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Autonomy::Supervised => "supervised",
             Autonomy::Checkpointed => "checkpointed",
             Autonomy::Autonomous => "autonomous",
+        }
+    }
+
+    /// The level a user typed: its name, or "auto" for autonomous.
+    pub fn parse(s: &str) -> Option<Autonomy> {
+        match s.trim().to_lowercase().as_str() {
+            "supervised" | "safe" => Some(Autonomy::Supervised),
+            "checkpointed" | "checkpoint" => Some(Autonomy::Checkpointed),
+            "autonomous" | "auto" => Some(Autonomy::Autonomous),
+            _ => None,
         }
     }
 }
@@ -148,6 +164,10 @@ pub struct Settings {
     /// At a terminal, tasks run as background agents while the chat stays
     /// open; off = every request runs in the chat, one at a time.
     pub background_agents: bool,
+    /// Commands that only read (ls, cat, head, grep, find, git status…)
+    /// go ahead without asking, at every level. Paths outside the project
+    /// still ask.
+    pub auto_read: bool,
 }
 
 /// How the agent of a tier works (`[agents.simple]`, `[agents.complex]`).
@@ -193,6 +213,7 @@ impl Default for Settings {
             git_name: String::new(),
             git_email: String::new(),
             background_agents: true,
+            auto_read: true,
         }
     }
 }

@@ -117,6 +117,7 @@ fn ctx<'a>(w: &'a World, provider: &'a MockProvider, config: &'a Config) -> Ctx<
             project: &w.project,
             omx_home: &w.home,
             autonomy: config.settings.autonomy,
+            auto_read: config.settings.auto_read,
             command_env: &w.env,
             command_timeout: 10,
             mask: &w.mask,
