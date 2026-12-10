@@ -81,6 +81,16 @@ pub const COMMANDS: &[Command] = &[
         what: "route each message again",
     },
     Command {
+        name: "/mode",
+        args: "[supervised|checkpointed|auto]",
+        what: "how much runs without asking (saved)",
+    },
+    Command {
+        name: "/mode reads",
+        args: "on|off",
+        what: "read-only commands (ls, cat, grep…) go ahead without asking",
+    },
+    Command {
         name: "/agents",
         args: "",
         what: "the background agents of this chat",
@@ -94,6 +104,16 @@ pub const COMMANDS: &[Command] = &[
         name: "/stop",
         args: "<n|all>",
         what: "stop a background agent",
+    },
+    Command {
+        name: "/pair",
+        args: "[agent agent…] <task>",
+        what: "run a task on two named agents at once: one changes, one reviews",
+    },
+    Command {
+        name: "/compare",
+        args: "<n> <n>",
+        what: "the reports of two agents, one after the other",
     },
     Command {
         name: "/cost",
@@ -121,6 +141,70 @@ pub const COMMANDS: &[Command] = &[
         what: "leave omx (Ctrl-D works too)",
     },
 ];
+
+/// `/pair [names…] <task>`: the named agents (leading words that are
+/// named agents, else `settings.pair`) and the task.
+fn parse_pair(
+    arg: &str,
+    config: &omx_core::config::Config,
+) -> std::result::Result<(Vec<(String, String)>, String), String> {
+    let named = config.named_agents();
+    let mut names = Vec::new();
+    let mut rest = arg.trim();
+    while let Some((word, tail)) = rest
+        .split_once(char::is_whitespace)
+        .or(Some((rest, "")))
+        .filter(|(w, _)| named.contains(w))
+    {
+        names.push(word.to_string());
+        rest = tail.trim_start();
+    }
+    if names.is_empty() {
+        names = config.settings.pair.clone();
+    }
+    if names.is_empty() {
+        return Err(if named.is_empty() {
+            "No named agents yet. Add two to ~/.omx/config.toml, e.g. [agents.claude] with model = \"<model id>\", \
+             then /pair claude gpt <task>."
+                .to_string()
+        } else {
+            format!(
+                "Name the agents: /pair {} <task> (named agents: {}), or set settings.pair.",
+                named.iter().take(2).copied().collect::<Vec<_>>().join(" "),
+                named.join(", ")
+            )
+        });
+    }
+    let profiles = config.pair_profiles(&names).map_err(|e| e.to_string())?;
+    if rest.is_empty() {
+        return Err("Say what the pair should do: /pair [agents…] <task>.".into());
+    }
+    Ok((profiles, rest.to_string()))
+}
+
+/// What each agent of a pair is told about the others.
+fn pair_note(me: usize, agents: &[(u32, String)]) -> String {
+    let others: Vec<String> = agents
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != me)
+        .map(|(_, (id, name))| format!("#{id} ({name})"))
+        .collect();
+    let others = others.join(", ");
+    if me == 0 {
+        format!(
+            "You work as a pair on this task: {others} takes on the same task at the same time, only reading and \
+             reviewing. You are the one who makes the changes.\n"
+        )
+    } else {
+        let (id, name) = &agents[0];
+        format!(
+            "You work as a pair on this task: #{id} ({name}) makes the changes at the same time. You are a \
+             reviewer and can only read (commands that read; no file changes). Look at the code the task touches \
+             and report how you would do it, what is easy to miss, and the risks. Don't wait for the other agent.\n"
+        )
+    }
+}
 
 fn help() -> String {
     let mut s = String::new();
@@ -667,7 +751,15 @@ pub async fn run(app: &mut App) -> Result<()> {
             "  {} {}   {}",
             teal.apply_to(format!("{:<10}", "Mode")),
             config.settings.autonomy.as_str(),
-            style.dim(mode_what(config.settings.autonomy))
+            style.dim(&format!(
+                "{}{}",
+                mode_what(config.settings.autonomy),
+                if config.settings.auto_read {
+                    "; read-only commands go ahead"
+                } else {
+                    ""
+                }
+            ))
         );
         println!(
             "\n  {}",
@@ -693,6 +785,7 @@ pub async fn run(app: &mut App) -> Result<()> {
     // the editor, until it can't read this terminal; then the plain prompt
     let mut editor_on = tty;
     let mut hub = Hub::new();
+    hub.set_root(&project.root.display().to_string());
     let db = app.loaded.paths.db();
     loop {
         let mut read = None;
@@ -754,6 +847,8 @@ pub async fn run(app: &mut App) -> Result<()> {
         if line.is_empty() {
             continue;
         }
+        // `/pair`: the named agents and the task
+        let mut pair: Option<(Vec<(String, String)>, String)> = None;
         let (cmd, arg) = line
             .split_once(char::is_whitespace)
             .map(|(c, a)| (c, a.trim()))
@@ -819,6 +914,120 @@ pub async fn run(app: &mut App) -> Result<()> {
             "/help" => {
                 println!("{}", help());
                 continue;
+            }
+            "/mode" => {
+                use omx_core::config::Autonomy;
+                let s = &mut app.loaded.config.settings;
+                let changed = match arg.split_whitespace().collect::<Vec<_>>().as_slice() {
+                    [] => false,
+                    ["reads", v] if matches!(*v, "on" | "off") => {
+                        s.auto_read = *v == "on";
+                        true
+                    }
+                    [level] => {
+                        match Autonomy::parse(level) {
+                            Some(a) => {
+                                s.autonomy = a;
+                                true
+                            }
+                            None => {
+                                println!(
+                                "{}",
+                                style.warn("Use /mode supervised|checkpointed|auto or /mode reads on|off.")
+                            );
+                                continue;
+                            }
+                        }
+                    }
+                    _ => {
+                        println!(
+                            "{}",
+                            style.warn(
+                                "Use /mode supervised|checkpointed|auto or /mode reads on|off."
+                            )
+                        );
+                        continue;
+                    }
+                };
+                if changed {
+                    if let Err(e) = crate::setup::save(app) {
+                        println!("{}", style.warn(&format!("Not saved: {e}")));
+                    }
+                    let (c, _) = app.effective_config()?;
+                    config = c;
+                    (provider, mask, env) = runtime(app, &config);
+                }
+                let s = &config.settings;
+                println!(
+                    "{}",
+                    style.dim(&format!(
+                        "· Mode: {}: {}.",
+                        s.autonomy.as_str(),
+                        mode_what(s.autonomy)
+                    ))
+                );
+                println!(
+                    "{}",
+                    style.dim(&format!(
+                        "· Read-only commands: {}.",
+                        if s.auto_read {
+                            "go ahead without asking (/mode reads off to ask)"
+                        } else {
+                            "ask like the rest (/mode reads on to let them go ahead)"
+                        }
+                    ))
+                );
+                if !changed {
+                    let levels: Vec<&str> = Autonomy::ALL.iter().map(|a| a.as_str()).collect();
+                    println!(
+                        "{}",
+                        style.dim(&format!(
+                            "· Change it with /mode {} (auto = autonomous). Hard limits (deleting, installing, network, pushing, paths outside the project) always ask.",
+                            levels.join("|")
+                        ))
+                    );
+                } else if hub.running() > 0 {
+                    println!(
+                        "{}",
+                        style.dim("· Agents already at work keep their mode; answer a to let one go ahead.")
+                    );
+                }
+                continue;
+            }
+            "/compare" => {
+                hub.drain();
+                let ids: Option<Vec<u32>> = arg
+                    .split_whitespace()
+                    .map(|n| n.trim_start_matches('#').parse().ok())
+                    .collect();
+                match ids.filter(|v| v.len() >= 2).map(|v| hub.compare(&v)) {
+                    Some(Ok(lines)) => print_tinted(&style, &lines),
+                    Some(Err(n)) => println!(
+                        "{}",
+                        style.warn(&format!("There is no agent #{n}; /agents lists them."))
+                    ),
+                    None => println!(
+                        "{}",
+                        style.warn("Use /compare <n> <n>; /agents lists them.")
+                    ),
+                }
+                continue;
+            }
+            "/pair" => {
+                if !(editor_on && config.settings.background_agents) {
+                    println!(
+                        "{}",
+                        style.warn("/pair runs background agents: it needs a terminal and settings.background_agents on.")
+                    );
+                    continue;
+                }
+                match parse_pair(arg, &config) {
+                    Ok(p) => pair = Some(p),
+                    Err(e) => {
+                        println!("{}", style.warn(&e));
+                        continue;
+                    }
+                }
             }
             "/usage" => {
                 crate::usage_cmd::run(app, arg == "project")?;
@@ -973,6 +1182,8 @@ pub async fn run(app: &mut App) -> Result<()> {
                 project: &project,
                 omx_home: &home,
                 autonomy: config.settings.autonomy,
+                auto_read: config.settings.auto_read,
+                read_only: false,
                 command_env: &env,
                 command_timeout: config.settings.command_timeout,
                 mask: &mask,
@@ -995,53 +1206,125 @@ pub async fn run(app: &mut App) -> Result<()> {
             session.tier = None;
         }
         hub.drain();
-        let begun = match tiers::begin(&ctx, &mut app.store, &mut ui, &mut session, &line).await {
-            Ok(Some(b)) => b,
-            Ok(None) => continue,
-            Err(e) => {
-                println!("{}", style.red(&format!("Error: {e}")));
+        let (task, begs) = if let Some((profiles, task)) = pair {
+            // a pair skips the Conductor: the user picked the models
+            let mut begs = Vec::new();
+            for (name, model) in &profiles {
+                match tiers::begin_named(&ctx, &mut app.store, &session, &task, name, model) {
+                    Ok(b) => begs.push(b),
+                    Err(e) => {
+                        println!("{}", style.red(&format!("Error: {e}")));
+                        begs.clear();
+                        break;
+                    }
+                }
+            }
+            (task, begs)
+        } else {
+            let begun = match tiers::begin(&ctx, &mut app.store, &mut ui, &mut session, &line).await
+            {
+                Ok(Some(b)) => b,
+                Ok(None) => continue,
+                Err(e) => {
+                    println!("{}", style.red(&format!("Error: {e}")));
+                    continue;
+                }
+            };
+            if begun.chat {
+                // conversation: answered here, knowing what the agents do
+                let mut b = begun;
+                b.work = hub.roster(None);
+                if let Err(e) = tiers::finish(&ctx, &mut app.store, &mut ui, &mut session, b).await
+                {
+                    println!("{}", style.red(&format!("Error: {e}")));
+                }
                 continue;
             }
-        };
-        if begun.chat {
-            // conversation: answered here, knowing what the agents do
-            let mut b = begun;
-            b.work = hub.roster(None);
-            if let Err(e) = tiers::finish(&ctx, &mut app.store, &mut ui, &mut session, b).await {
-                println!("{}", style.red(&format!("Error: {e}")));
+            let mut begs = vec![begun];
+            // settings.pair: a complex task runs on the pair (validated on load)
+            let profiles = config
+                .pair_profiles(&config.settings.pair)
+                .unwrap_or_default();
+            if begs[0].role() == "complex" && !profiles.is_empty() {
+                let (first, rest) = profiles.split_first().expect("a pair has two");
+                begs[0].assign(&first.0, &first.1);
+                for (name, model) in rest {
+                    match tiers::begin_named(&ctx, &mut app.store, &session, &line, name, model) {
+                        Ok(b) => begs.push(b),
+                        Err(e) => println!("{}", style.red(&format!("Error: {e}"))),
+                    }
+                }
             }
+            (line.clone(), begs)
+        };
+        if begs.is_empty() {
             continue;
         }
-        let mut b = begun;
-        let id = hub.next_id();
-        b.work = hub.agent_work(id);
-        let (role, model) = (b.role(), b.model().to_string());
-        let agent_env = AgentEnv {
-            provider: provider.clone(),
-            cooldowns: cooldowns.clone(),
-            config: config.clone(),
-            project: project.clone(),
-            omx_home: home.clone(),
-            command_env: env.clone(),
-            mask: mask.clone(),
-            db: db.clone(),
-            session_id: session.id.clone(),
-            retry_delay: RETRY_DELAY,
-        };
-        hub.start(agent_env, session.clone(), b);
+        let first = hub.next_id();
+        let names: Vec<(u32, String)> = begs
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (first + i as u32, b.agent_name().unwrap_or("").to_string()))
+            .collect();
+        let paired = begs.len() > 1;
+        let mut started = Vec::new();
+        for (i, mut b) in begs.into_iter().enumerate() {
+            let id = hub.next_id();
+            b.work = hub.agent_work(id);
+            if paired {
+                b.review = i > 0;
+                b.work.push_str(&pair_note(i, &names));
+            }
+            let (role, model) = (b.role().to_string(), b.model().to_string());
+            let agent_env = AgentEnv {
+                provider: provider.clone(),
+                cooldowns: cooldowns.clone(),
+                config: config.clone(),
+                project: project.clone(),
+                omx_home: home.clone(),
+                command_env: env.clone(),
+                mask: mask.clone(),
+                db: db.clone(),
+                session_id: session.id.clone(),
+                retry_delay: RETRY_DELAY,
+            };
+            hub.start(agent_env, session.clone(), b);
+            let what = if !paired {
+                "works on it"
+            } else if i == 0 {
+                "makes the changes"
+            } else {
+                "reviews (read-only)"
+            };
+            println!(
+                "{}",
+                style.dim(&format!(
+                    "· Agent #{id} ({role}, {}) {what} in the background. Keep chatting; it reports here.",
+                    short_model(&model)
+                ))
+            );
+            started.push(format!("#{id} on {model} ({role})"));
+        }
+        if paired {
+            println!(
+                "{}",
+                style.dim(&format!(
+                    "· /compare {} shows their reports together when they are done.",
+                    names
+                        .iter()
+                        .map(|(id, _)| id.to_string())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                ))
+            );
+        }
         // the conversation says what happened, so a follow-up has context
-        session.history.push(Message::user(line.clone()));
+        session.history.push(Message::user(task));
         session.history.push(Message::assistant(format!(
-            "(Agent #{id} took this on in the background, on {model} ({role}). Its report will be in my \
-             instructions when it is done.)"
+            "(Agent {} took this on in the background. Reports will be in my instructions when they are \
+             done.)",
+            started.join(" and agent ")
         )));
-        println!(
-            "{}",
-            style.dim(&format!(
-                "· Agent #{id} ({role}, {}) works on it in the background. Keep chatting; it reports here.",
-                short_model(&model)
-            ))
-        );
     }
     let stopped = hub.stop_all();
     stop_agents(app, &stopped);
@@ -1066,5 +1349,86 @@ fn leave(ui: &mut TerminalUi, hub: &mut Hub, app: &App) -> bool {
         true
     } else {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CONFIG: &str = r#"
+[routing]
+conductor = "off"
+simple = "openai/gpt-5.5-mini"
+complex = "openai/gpt-5.5"
+
+[models."openai/gpt-5.5-mini"]
+[models."openai/gpt-5.5"]
+[models."anthropic/claude-opus-5-5"]
+
+[agents.claude]
+model = "anthropic/claude-opus-5-5"
+
+[agents.gpt]
+model = "openai/gpt-5.5"
+"#;
+
+    #[test]
+    fn pair_takes_named_agents_then_the_task() {
+        let c = omx_core::config::Config::parse(CONFIG).unwrap();
+        let (p, task) = parse_pair("claude gpt fix the  login bug", &c).unwrap();
+        assert_eq!(
+            p,
+            [
+                (
+                    "claude".to_string(),
+                    "anthropic/claude-opus-5-5".to_string()
+                ),
+                ("gpt".to_string(), "openai/gpt-5.5".to_string()),
+            ]
+        );
+        assert_eq!(task, "fix the  login bug");
+        // the order picks who changes things
+        let (p, _) = parse_pair("gpt claude x", &c).unwrap();
+        assert_eq!(p[0].0, "gpt");
+
+        // one name, no names, no task, the same twice
+        assert!(
+            parse_pair("claude fix it", &c)
+                .unwrap_err()
+                .contains("at least two")
+        );
+        assert!(
+            parse_pair("fix it", &c)
+                .unwrap_err()
+                .contains("/pair claude gpt")
+        );
+        assert!(
+            parse_pair("claude gpt", &c)
+                .unwrap_err()
+                .contains("Say what")
+        );
+        assert!(
+            parse_pair("claude claude x", &c)
+                .unwrap_err()
+                .contains("twice")
+        );
+
+        // settings.pair is the default pair
+        let c = omx_core::config::Config::parse(&format!(
+            "[settings]\npair = [\"gpt\", \"claude\"]\n{CONFIG}"
+        ))
+        .unwrap();
+        let (p, task) = parse_pair("fix it", &c).unwrap();
+        assert_eq!((p[0].0.as_str(), task.as_str()), ("gpt", "fix it"));
+    }
+
+    #[test]
+    fn a_pair_note_says_who_changes_and_who_reviews() {
+        let agents = [(5, "claude".to_string()), (6, "gpt".to_string())];
+        let writer = pair_note(0, &agents);
+        assert!(writer.contains("#6 (gpt)") && writer.contains("makes the changes"));
+        let reviewer = pair_note(1, &agents);
+        assert!(reviewer.contains("#5 (claude)") && reviewer.contains("only read"));
     }
 }

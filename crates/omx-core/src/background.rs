@@ -148,6 +148,8 @@ impl AgentEnv {
                 project: &self.project,
                 omx_home: &self.omx_home,
                 autonomy: self.config.settings.autonomy,
+                auto_read: self.config.settings.auto_read,
+                read_only: false,
                 command_env: &self.command_env,
                 command_timeout: self.config.settings.command_timeout,
                 mask: &self.mask,

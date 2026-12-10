@@ -172,6 +172,11 @@ pub struct ToolEnv<'a> {
     pub project: &'a Project,
     pub omx_home: &'a Path,
     pub autonomy: Autonomy,
+    /// Commands that only read go ahead without asking (settings.auto_read).
+    pub auto_read: bool,
+    /// A reviewing agent of a pair: it may only run commands that read
+    /// (see [`autonomy::is_read_only`]); every other tool is refused.
+    pub read_only: bool,
     /// Environment for commands (see [`bash::command_env`]).
     pub command_env: &'a [(String, String)],
     pub command_timeout: u32,
@@ -207,6 +212,11 @@ pub async fn dispatch(
     call: &ToolCall,
 ) -> String {
     let args = call.args().unwrap_or(Value::Null);
+    if env.read_only && call.name != EXECUTE_BASH {
+        let note = READ_ONLY_NOTE.to_string();
+        ui.event(Event::ToolError(note.clone()));
+        return note;
+    }
     match call.name.as_str() {
         EXECUTE_BASH => run_command(env, ui, arg(&args, "command").unwrap_or("")).await,
         WRITE_FILE | EDIT_FILE => {
@@ -259,10 +269,22 @@ pub async fn dispatch(
     }
 }
 
+/// What a reviewing agent is told when it tries to change something.
+pub const READ_ONLY_NOTE: &str = "You are reviewing: another agent makes the changes. Only commands that read \
+     (ls, cat, grep, find, sed -n, git status/diff/log…) inside the project are allowed. Put what you would \
+     change in your report instead.";
+
 async fn run_command(env: &ToolEnv<'_>, ui: &mut dyn Ui, command: &str) -> String {
     let outside = autonomy::paths_outside_scope(command, &env.project.root);
+    if env.read_only && !(outside.is_empty() && autonomy::is_read_only(command)) {
+        let note = READ_ONLY_NOTE.to_string();
+        ui.event(Event::ToolError(note.clone()));
+        return note;
+    }
     let (ask, why) = autonomy::decide(env.autonomy, autonomy::Action::Command, command, &outside);
+    let reads = env.auto_read && outside.is_empty() && autonomy::is_read_only(command);
     if ask
+        && !reads
         && let Answer::Reject(reason) = ui
             .approve(Ask::Command {
                 command,

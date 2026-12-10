@@ -481,6 +481,184 @@ fn classify_at(command: &str, depth: usize) -> Kinds {
     kinds
 }
 
+// -------------------------------------------------------------- read-only
+
+/// Commands that only read, whatever their arguments (checked further below
+/// for the ones that can write: find, sed, sort, uniq, git).
+const READERS: &[&str] = &[
+    "ls",
+    "cat",
+    "head",
+    "tail",
+    "wc",
+    "grep",
+    "egrep",
+    "fgrep",
+    "rg",
+    "ag",
+    "tree",
+    "pwd",
+    "echo",
+    "printf",
+    "file",
+    "stat",
+    "du",
+    "df",
+    "cut",
+    "tr",
+    "nl",
+    "diff",
+    "cmp",
+    "basename",
+    "dirname",
+    "realpath",
+    "readlink",
+    "which",
+    "type",
+    "true",
+    "jq",
+    "column",
+    "fold",
+    "rev",
+    "md5",
+    "md5sum",
+    "shasum",
+    "sha256sum",
+    "cd",
+    "find",
+    "sed",
+    "sort",
+    "uniq",
+    "git",
+    "date",
+    "whoami",
+    "uname",
+];
+const GIT_READERS: &[&str] = &[
+    "status",
+    "log",
+    "diff",
+    "show",
+    "ls-files",
+    "ls-tree",
+    "rev-parse",
+    "blame",
+    "shortlog",
+    "describe",
+    "grep",
+    "cat-file",
+    "branch",
+];
+
+/// Whether a shell command only reads: every simple command in it is a
+/// known reader, nothing is written with `>`, and nothing runs inside
+/// `$(...)` or backticks. A heuristic in the safe direction: false when
+/// unsure.
+pub fn is_read_only(command: &str) -> bool {
+    if command.trim().is_empty() || command.contains("$(") || command.contains('`') {
+        return false;
+    }
+    // redirects that write nothing
+    let mut plain = command.to_string();
+    for r in [
+        "2>&1",
+        "1>&2",
+        ">&2",
+        "&>/dev/null",
+        "2>/dev/null",
+        ">/dev/null",
+        "2> /dev/null",
+        "> /dev/null",
+    ] {
+        plain = plain.replace(r, " ");
+    }
+    if plain.contains('>') || plain.contains("<<") {
+        return false;
+    }
+    let segs = segments(&plain);
+    !segs.is_empty() && segs.iter().all(|w| segment_reads(w))
+}
+
+fn segment_reads(words: &[String]) -> bool {
+    let mut i = 0;
+    while i < words.len() && is_assignment(&words[i]) {
+        i += 1;
+    }
+    let Some(first) = words.get(i) else {
+        return true;
+    };
+    let name = basename(first);
+    if first.starts_with('$') || !READERS.contains(&name) {
+        return false;
+    }
+    let args = &words[i + 1..];
+    let has = |f: &str| {
+        args.iter()
+            .any(|a| a == f || a.starts_with(&format!("{f}=")))
+    };
+    match name {
+        "find" => ![
+            "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf",
+            "-fls",
+        ]
+        .iter()
+        .any(|f| has(f)),
+        "sed" => {
+            static PRINT: OnceLock<Regex> = OnceLock::new();
+            let print = PRINT.get_or_init(|| {
+                Regex::new(r"^(\$|[0-9]+(,([0-9]+|\$))?)p(;(\$|[0-9]+(,([0-9]+|\$))?)p)*$").unwrap()
+            });
+            // only `sed -n '<lines>p' files`
+            has("-n")
+                && !args
+                    .iter()
+                    .any(|a| a.starts_with("-i") || a == "--in-place")
+                && args
+                    .iter()
+                    .find(|a| !a.starts_with('-'))
+                    .is_some_and(|s| print.is_match(s))
+        }
+        "sort" => !args
+            .iter()
+            .any(|a| a.starts_with("-o") || a.starts_with("--output")),
+        // `uniq in out` writes `out`
+        "uniq" => args.iter().filter(|a| !a.starts_with('-')).count() <= 1,
+        "git" => {
+            let mut j = 0;
+            while j < args.len() && args[j].starts_with('-') {
+                j += if ["-C", "-c", "--git-dir", "--work-tree"].contains(&args[j].as_str()) {
+                    2
+                } else {
+                    1
+                };
+            }
+            let Some(sub) = args.get(j).map(String::as_str) else {
+                return false;
+            };
+            let rest = &args[j + 1..];
+            if !GIT_READERS.contains(&sub) || rest.iter().any(|a| a.starts_with("--output")) {
+                return false;
+            }
+            // `git branch` lists; with a name or -d/-m/-c it changes branches
+            sub != "branch"
+                || rest.iter().all(|a| {
+                    matches!(
+                        a.as_str(),
+                        "-a" | "-r"
+                            | "-v"
+                            | "-vv"
+                            | "--all"
+                            | "--remotes"
+                            | "--list"
+                            | "--show-current"
+                            | "--verbose"
+                    )
+                })
+        }
+        _ => true,
+    }
+}
+
 /// (ask?, why) for an action at a level. `outside` lists paths the command
 /// touches outside the project.
 pub fn decide(
@@ -706,6 +884,48 @@ mod tests {
         ];
         for (cmd, kinds) in cases {
             assert_eq!(classify(cmd), kinds, "{cmd:?}");
+        }
+    }
+
+    #[test]
+    fn read_only_commands() {
+        for cmd in [
+            "ls -la /x/proj | head -30",
+            "head -100 README.md",
+            "find scripts -name '*.gd' | head -20",
+            "find tests -name '*.gd' | wc -l && find levels -name '*.tres' | wc -l",
+            "find . -type f -name '*.md' -o -name '*.json' 2>/dev/null | head",
+            "cd sub && grep -rn foo . 2>&1 | head",
+            "sed -n '1,120p' src/a.rs; sed -n 200,\\$p b.rs",
+            "git status --short && git log --oneline -5 && git diff HEAD~1",
+            "git -C sub branch -a",
+            "LC_ALL=C sort a.txt | uniq -c",
+        ] {
+            assert!(is_read_only(cmd), "{cmd:?}");
+        }
+        for cmd in [
+            "",
+            "ls > out.txt",
+            "cat a >> b",
+            "cat <<EOF\nx\nEOF",
+            "echo $(rm x)",
+            "echo `whoami`",
+            "find . -name x -delete",
+            "find . -exec rm {} +",
+            "sed -i 's/a/b/' f",
+            "sed -n 's/a/b/w out' f",
+            "sort -o out in",
+            "uniq in out",
+            "git branch new",
+            "git branch -D old",
+            "git commit -m x",
+            "git diff --output=x",
+            "cargo test",
+            "ls | xargs rm",
+            "cat a | sh",
+            "$CMD",
+        ] {
+            assert!(!is_read_only(cmd), "{cmd:?}");
         }
     }
 
