@@ -303,15 +303,37 @@ pub struct Begun {
     pub work: String,
     /// It runs as a background agent (stored as `tasks.kind = 'agent'`).
     pub agent: bool,
+    /// A named agent of a pair (`[agents.<name>]`): its name, and the label
+    /// shown and stored as the tier ("complex·claude").
+    named: Option<(String, String)>,
+    /// A reviewer of a pair: it may only read (see `ToolEnv::read_only`).
+    pub review: bool,
 }
 
 impl Begun {
     pub fn task_id(&self) -> &str {
         &self.task_id
     }
-    /// "simple", "complex" or "override".
-    pub fn role(&self) -> &'static str {
-        self.seat.role()
+    /// "simple", "complex", "override", or a named agent's label
+    /// ("complex·claude").
+    pub fn role(&self) -> &str {
+        match &self.named {
+            Some((_, label)) => label,
+            None => self.seat.role(),
+        }
+    }
+    /// The named agent it runs as, if any.
+    pub fn agent_name(&self) -> Option<&str> {
+        self.named.as_ref().map(|(n, _)| n.as_str())
+    }
+
+    /// Run this request as the named agent `name` on `model` instead of
+    /// where the Conductor put it (no escalation or fallback then).
+    pub fn assign(&mut self, name: &str, model: &str) {
+        self.seat = Seat::Override;
+        self.model = model.to_string();
+        self.chat = false;
+        self.named = Some((name.to_string(), named_label(name)));
     }
     pub fn model(&self) -> &str {
         &self.model
@@ -319,6 +341,41 @@ impl Begun {
     pub fn message(&self) -> &str {
         &self.message
     }
+}
+
+/// How a named agent shows: "complex·claude".
+pub fn named_label(name: &str) -> String {
+    format!("complex·{name}")
+}
+
+/// Start `message` as the named agent `name` on `model`: its own task, no
+/// Conductor call (`/pair`).
+pub fn begin_named(
+    ctx: &Ctx<'_>,
+    store: &mut Store,
+    session: &Session,
+    message: &str,
+    name: &str,
+    model: &str,
+) -> crate::Result<Begun> {
+    let task_id = new_id("t");
+    insert_task(store, &task_id, &session.id, ctx.project_key)?;
+    let mut b = Begun {
+        task_id,
+        seat: Seat::Override,
+        model: String::new(),
+        message: message.to_string(),
+        started: Instant::now(),
+        tally: Tally::default(),
+        row: TaskRow::default(),
+        chat: false,
+        work: String::new(),
+        agent: false,
+        named: None,
+        review: false,
+    };
+    b.assign(name, model);
+    Ok(b)
 }
 
 /// Start one message of the chat: make its task and pick where it runs
@@ -355,6 +412,8 @@ pub async fn begin(
         chat: false,
         work: String::new(),
         agent: false,
+        named: None,
+        review: false,
     };
     let ctx = Ctx {
         provider: ctx.provider,
@@ -420,7 +479,10 @@ pub async fn finish(
         provider: ctx.provider,
         cooldowns: ctx.cooldowns,
         config: ctx.config,
-        tools: crate::tools::ToolEnv { ..ctx.tools },
+        tools: crate::tools::ToolEnv {
+            read_only: ctx.tools.read_only || b.review,
+            ..ctx.tools
+        },
         project_key: ctx.project_key,
         task_id: Some(&task_id),
         retry_delay: ctx.retry_delay,
@@ -480,6 +542,7 @@ async fn run_request(
 ) -> crate::Result<()> {
     let routing = &ctx.config.routing;
     let message = b.message.as_str();
+    let named = b.named.as_ref();
     let tally = &mut b.tally;
     let row = &mut b.row;
     let (mut seat, mut model) = (b.seat, b.model.clone());
@@ -549,9 +612,13 @@ async fn run_request(
             }
         )));
     } else {
-        ui.event(Event::Note(format!("Routed to: {model} ({})", seat.role())));
+        let label = named.map_or(seat.role(), |n| n.1.as_str());
+        ui.event(Event::Note(format!("Routed to: {model} ({label})")));
     }
-    row.tier = seat.role().into();
+    // a named agent's profile (tools, steps, instructions) goes by its name
+    let label = named.map_or(seat.role(), |n| n.1.as_str()).to_string();
+    let role = named.map_or(seat.role(), |n| n.0.as_str()).to_string();
+    row.tier = label.clone();
     row.model = model.clone();
 
     let memory = crate::memory::context(store, Some((ctx.project_key, &ctx.tools.project.name)))?;
@@ -559,18 +626,11 @@ async fn run_request(
         &ctx.tools.mask.mask_str(&memory),
         &ctx.tools.project.root.to_string_lossy(),
         &format!(
-            "Conductor: {}. Simple: {}. Complex: {}. This reply: {model} ({}).",
-            ctx.config.routing.conductor,
-            ctx.config.routing.simple,
-            ctx.config.routing.complex,
-            seat.role()
+            "Conductor: {}. Simple: {}. Complex: {}. This reply: {model} ({label}).",
+            ctx.config.routing.conductor, ctx.config.routing.simple, ctx.config.routing.complex,
         ),
         // conversation gets no agent setup: it isn't a task
-        &work_section(
-            ctx.config,
-            if b.chat { "chat" } else { seat.role() },
-            &b.work,
-        ),
+        &work_section(ctx.config, if b.chat { "chat" } else { &role }, &b.work),
     );
     let mut messages = agent::build_messages(&system, &session.history, message);
     session.last_turn_ok = false;
@@ -578,11 +638,11 @@ async fn run_request(
     let steps_for = |seat: &Seat| {
         ctx.config.max_steps(match seat {
             Seat::Tier(t) => t.as_str(),
-            Seat::Override => "complex",
+            Seat::Override => named.map_or("complex", |n| n.0.as_str()),
         })
     };
     'request: {
-        let role = seat.role();
+        let role = role.as_str();
         let mut steps = steps_for(&seat);
         let mut result =
             agent::run_turn(ctx, store, ui, &model, role, &mut messages, steps, tally).await;

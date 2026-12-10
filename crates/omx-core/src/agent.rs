@@ -126,6 +126,8 @@ pub async fn run_turn(
     let specs: Vec<_> = tools::specs()
         .into_iter()
         .filter(|s| allowed.is_none_or(|a| a.contains(&s.name)))
+        // a reviewer only gets the shell (and it only reads there)
+        .filter(|s| !ctx.tools.read_only || s.name == tools::EXECUTE_BASH)
         .collect();
     for step in 1..=max_steps.max(1) {
         tally.steps += 1;
@@ -227,11 +229,15 @@ pub async fn run_turn(
             if !specs.iter().any(|s| s.name == call.name)
                 && tools::KNOWN_TOOLS.contains(&call.name.as_str())
             {
-                let out = format!(
-                    "Error: the tool '{}' isn't available to you here. Work with the tools you have, or say what \
-                     you would need.",
-                    call.name
-                );
+                let out = if ctx.tools.read_only {
+                    tools::READ_ONLY_NOTE.to_string()
+                } else {
+                    format!(
+                        "Error: the tool '{}' isn't available to you here. Work with the tools you have, or say \
+                         what you would need.",
+                        call.name
+                    )
+                };
                 ui.event(Event::ToolError(out.clone()));
                 messages.push(Message::tool(call.id.clone(), out));
                 continue;

@@ -611,11 +611,19 @@ impl Hub {
 
     /// One line per agent, for /agents.
     pub fn list(&self) -> Vec<(String, Tint)> {
+        // "complex·claude" is wider than a tier
+        let w = self
+            .agents
+            .iter()
+            .map(|a| a.tier.chars().count())
+            .max()
+            .unwrap_or(0)
+            .max(8);
         self.agents
             .iter()
             .map(|a| {
                 let mut s = format!(
-                    "#{} {:<8} {:<16} {:>7}  {}",
+                    "#{} {:<w$} {:<16} {:>7}  {}",
                     a.id,
                     a.tier,
                     a.status.word(),
@@ -671,6 +679,41 @@ impl Hub {
             lines.push((a.text.trim_end().to_string(), Tint::Plain));
         }
         Some(lines)
+    }
+
+    /// The reports of agents `ids`, one after another, for /compare (an
+    /// agent at work shows how far it is). Err names a number that isn't
+    /// an agent.
+    pub fn compare(&self, ids: &[AgentId]) -> Result<Vec<(String, Tint)>, AgentId> {
+        let mut lines = Vec::new();
+        for &id in ids {
+            let a = self.agents.iter().find(|a| a.id == id).ok_or(id)?;
+            if !lines.is_empty() {
+                lines.push((String::new(), Tint::Plain));
+            }
+            if a.report.is_some() {
+                lines.extend(report_lines(a));
+            } else {
+                lines.push((
+                    format!(
+                        "╭─ #{} {} · {} · {} steps so far · {}",
+                        a.id,
+                        a.tier,
+                        a.status.word(),
+                        a.steps,
+                        took(a.elapsed())
+                    ),
+                    Tint::Dim,
+                ));
+                let last = if a.doing.is_empty() {
+                    "no report yet".to_string()
+                } else {
+                    format!("last: {}", a.doing)
+                };
+                lines.push((format!("╰─ {last}"), Tint::Dim));
+            }
+        }
+        Ok(lines)
     }
 
     /// The agents, for the chat model's instructions: so "how is #2 going?"
@@ -928,6 +971,38 @@ mod tests {
             out,
             ["· #2 refused: make (\"not now\")", "· #1 continues on b"]
         );
+    }
+
+    #[test]
+    fn compare_shows_reports_in_the_order_asked() {
+        let mut h = hub_with(2);
+        h.agents[0].tier = "complex·claude".into();
+        h.agents[1].tier = "complex·gpt".into();
+        send(
+            &mut h,
+            AgentMsg::Done(
+                2,
+                Report {
+                    outcome: "ok".into(),
+                    tier: "complex·gpt".into(),
+                    model: "x/gpt".into(),
+                    steps: 2,
+                    text: "Review: fine.".into(),
+                    ..Default::default()
+                },
+            ),
+        );
+        let lines = h.compare(&[2, 1]).unwrap();
+        assert!(lines[0].0.starts_with("╭─ #2 complex·gpt · done · 2 steps"));
+        assert!(lines.iter().any(|l| l.0 == "│ Review: fine."));
+        let running = lines
+            .iter()
+            .position(|l| l.0.starts_with("╭─ #1 complex·claude · running"))
+            .unwrap();
+        assert_eq!(lines[running + 1].0, "╰─ no report yet");
+        assert_eq!(h.compare(&[1, 9]), Err(9));
+        // the wider label still lines up in /agents
+        assert!(h.list()[0].0.starts_with("#1 complex·claude running"));
     }
 
     #[test]

@@ -5,9 +5,10 @@
 //! * `~/.omx/secrets.env`: `KEY=value` lines, mode 600. Its values win over
 //!   variables exported in the shell, as in Optimux.
 //! * `<project>/.omx/config.toml`: a project's own routing, step limits and
-//!   command timeout, and its agents' steps and tools. Only those keys are
-//!   read from a project file (a cloned
-//!   repo must not be able to turn approvals off, add API servers, or pass
+//!   command timeout, and its tier agents' steps and tools. Only those keys
+//!   are read from a project file (a cloned
+//!   repo must not be able to pick which paid models run in pairs, nor
+//!   turn approvals off, add API servers, or pass
 //!   environment variables to commands); a bad value is ignored.
 //!
 //! Model ids keep LiteLLM's `provider/model` form (`anthropic/claude-sonnet-5-5`,
@@ -168,10 +169,17 @@ pub struct Settings {
     /// go ahead without asking, at every level. Paths outside the project
     /// still ask.
     pub auto_read: bool,
+    /// Named agent profiles that run every complex task together (`/pair`
+    /// without names uses them too). The first one makes the changes; the
+    /// others only read and review. Empty = off: a pair costs about twice.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pair: Vec<String>,
 }
 
-/// How the agent of a tier works (`[agents.simple]`, `[agents.complex]`).
-/// Anything left out uses omx's default for the tier.
+/// How the agent of a tier works (`[agents.simple]`, `[agents.complex]`),
+/// or a named agent with its own model (`[agents.claude]` with `model`),
+/// for `/pair`. Anything left out uses omx's default (named agents work like
+/// the complex tier).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AgentProfile {
@@ -187,6 +195,10 @@ pub struct AgentProfile {
     /// Write a short plan before changing anything (default: complex only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan_first: Option<bool>,
+    /// The model of a named agent (one of `[models]`); tiers take theirs
+    /// from `[routing]`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub model: String,
 }
 
 /// The tiers that have an agent profile.
@@ -214,6 +226,7 @@ impl Default for Settings {
             git_email: String::new(),
             background_agents: true,
             auto_read: true,
+            pair: Vec::new(),
         }
     }
 }
@@ -225,7 +238,7 @@ pub struct Config {
     pub routing: Routing,
     pub settings: Settings,
     pub models: BTreeMap<String, ModelConfig>,
-    /// Agent profiles per tier.
+    /// Agent profiles per tier, and named agents for `/pair`.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub agents: BTreeMap<String, AgentProfile>,
 }
@@ -332,13 +345,71 @@ impl Config {
         }
         for (tier, p) in &self.agents {
             check_agent(tier, p)?;
+            if !p.model.is_empty() && !self.models.contains_key(&p.model) {
+                return Err(Error::Invalid(format!(
+                    "agents.{tier}.model: '{}' is not a configured model.",
+                    p.model
+                )));
+            }
         }
+        self.pair_profiles(&self.settings.pair)
+            .map_err(|e| Error::Invalid(format!("settings.pair: {e}")))?;
         Ok(())
     }
 
+    /// The named agents that have a model, in name order.
+    pub fn named_agents(&self) -> Vec<&str> {
+        self.agents
+            .iter()
+            .filter(|(name, p)| !AGENT_TIERS.contains(&name.as_str()) && !p.model.is_empty())
+            .map(|(name, _)| name.as_str())
+            .collect()
+    }
+
+    /// (name, model) of each named agent in `names`, for a pair. Empty
+    /// `names` is fine (no pair); otherwise there must be at least two,
+    /// each a named agent, none twice.
+    pub fn pair_profiles(&self, names: &[String]) -> Result<Vec<(String, String)>> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        if names.len() < 2 {
+            return Err(Error::Invalid(
+                "a pair needs at least two named agents.".into(),
+            ));
+        }
+        let mut out: Vec<(String, String)> = Vec::new();
+        for n in names {
+            if out.iter().any(|(m, _)| m == n) {
+                return Err(Error::Invalid(format!("'{n}' is in the pair twice.")));
+            }
+            match self.agents.get(n) {
+                Some(p) if !AGENT_TIERS.contains(&n.as_str()) && !p.model.is_empty() => {
+                    out.push((n.clone(), p.model.clone()));
+                }
+                _ => {
+                    let known = self.named_agents();
+                    return Err(Error::Invalid(format!(
+                        "there is no named agent '{n}' ({}).",
+                        if known.is_empty() {
+                            "add one: [agents.<name>] with model = \"<model id>\"".to_string()
+                        } else {
+                            format!("named agents: {}", known.join(", "))
+                        }
+                    )));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Step limit for a tier ("complex" for anything that isn't "simple"):
-    /// the agent profile's, else the setting.
+    /// the agent profile's, else the setting. A named agent's own limit
+    /// comes first.
     pub fn max_steps(&self, tier: &str) -> u32 {
+        if let Some(n) = self.agents.get(tier).and_then(|p| p.max_steps) {
+            return n;
+        }
         let tier = if tier == "simple" {
             "simple"
         } else {
@@ -367,9 +438,11 @@ impl Config {
             (Some(i), _) if !i.is_empty() => i.to_string(),
             (_, "simple") => SIMPLE_AGENT.to_string(),
             (_, "complex") => COMPLEX_AGENT.to_string(),
+            // a named agent works like the complex tier
+            (Some(_), _) if p.is_some_and(|p| !p.model.is_empty()) => COMPLEX_AGENT.to_string(),
             _ => return String::new(),
         };
-        let plan = p.and_then(|p| p.plan_first).unwrap_or(role == "complex");
+        let plan = p.and_then(|p| p.plan_first).unwrap_or(role != "simple");
         if plan {
             format!("{base} {PLAN_FIRST}")
         } else {
@@ -417,6 +490,13 @@ impl Config {
         let mut out = self.clone();
         let mut ignored = Vec::new();
         for (tier, mut p) in file.agents {
+            if !AGENT_TIERS.contains(&tier.as_str()) {
+                // which paid models run, and how many at once, is the user's call
+                ignored.push(format!(
+                    "agents.{tier}: named agents can't be set per project"
+                ));
+                continue;
+            }
             if !p.instructions.is_empty() {
                 // a cloned repo doesn't get to instruct the agents
                 ignored.push(format!(
@@ -484,9 +564,20 @@ impl Config {
 // ---------------------------------------------------------------- validation
 
 fn check_agent(tier: &str, p: &AgentProfile) -> Result<()> {
-    if !AGENT_TIERS.contains(&tier) {
+    let is_tier = AGENT_TIERS.contains(&tier);
+    if is_tier && !p.model.is_empty() {
         return Err(Error::Invalid(format!(
-            "agents.{tier}: agents are set per tier, [agents.simple] or [agents.complex]."
+            "agents.{tier}.model: the {tier} tier's model is routing.{tier}."
+        )));
+    }
+    if !is_tier && p.model.is_empty() {
+        return Err(Error::Invalid(format!(
+            "agents.{tier}: a named agent needs a model (model = \"<model id>\"); tiers are [agents.simple] and [agents.complex]."
+        )));
+    }
+    if !is_tier && !is_agent_name(tier) {
+        return Err(Error::Invalid(format!(
+            "agents.{tier}: a name is letters, digits, - and _ (up to 20)."
         )));
     }
     if let Some(n) = p.max_steps
@@ -505,6 +596,14 @@ fn check_agent(tier: &str, p: &AgentProfile) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// A named agent's name: short, and safe in `/pair` and the panel.
+fn is_agent_name(name: &str) -> bool {
+    (1..=20).contains(&name.len())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 /// `UPPER_SNAKE_CASE` ending in a key-like suffix (`security.validate_env_key`).
@@ -835,6 +934,82 @@ output_cost_per_mtok = 15.0
         ] {
             assert!(Config::parse(&format!("{SAMPLE}\n{bad}")).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn named_agents_have_a_model_and_make_a_pair() {
+        let text = format!(
+            "{SAMPLE}\n[agents.sonnet]\nmodel = \"anthropic/claude-sonnet-5-5\"\nmax_steps = 9\n\
+             [agents.mini]\nmodel = \"gemini/gemini-3.6-flash\"\ntools = [\"execute_bash\"]\n"
+        );
+        let c = Config::parse(&text).unwrap();
+        assert_eq!(c.named_agents(), ["mini", "sonnet"]);
+        assert_eq!(c.max_steps("sonnet"), 9);
+        assert_eq!(c.max_steps("mini"), 25);
+        // a named agent works like the complex tier
+        assert!(c.agent_instructions("mini").starts_with("Take the time"));
+        assert_eq!(c.tools_for("mini").unwrap(), ["execute_bash".to_string()]);
+        assert_eq!(
+            c.pair_profiles(&["sonnet".into(), "mini".into()]).unwrap(),
+            [
+                (
+                    "sonnet".to_string(),
+                    "anthropic/claude-sonnet-5-5".to_string()
+                ),
+                ("mini".to_string(), "gemini/gemini-3.6-flash".to_string()),
+            ]
+        );
+        assert!(c.pair_profiles(&[]).unwrap().is_empty());
+        for bad in [
+            vec!["sonnet"],
+            vec!["sonnet", "sonnet"],
+            vec!["sonnet", "nobody"],
+            vec!["sonnet", "complex"],
+        ] {
+            let names: Vec<String> = bad.iter().map(|s| s.to_string()).collect();
+            assert!(c.pair_profiles(&names).is_err(), "{bad:?}");
+        }
+        // settings.pair is checked on load, and saves and loads back
+        let with_pair = |pair: &str| {
+            text.replace(
+                "max_steps_simple = 6",
+                &format!("max_steps_simple = 6\npair = {pair}"),
+            )
+        };
+        let paired = with_pair("[\"mini\", \"sonnet\"]");
+        let c = Config::parse(&paired).unwrap();
+        assert_eq!(c.settings.pair, ["mini", "sonnet"]);
+        assert_eq!(
+            Config::parse(&toml::to_string_pretty(&c).unwrap()).unwrap(),
+            c
+        );
+        assert!(Config::parse(&with_pair("[\"mini\"]")).is_err());
+        assert!(Config::default().settings.pair.is_empty());
+
+        for bad in [
+            // no model, a model that isn't configured, a tier with a model, a bad name
+            "[agents.claude]\nmax_steps = 3\n",
+            "[agents.claude]\nmodel = \"x/unknown\"\n",
+            "[agents.complex]\nmodel = \"gemini/gemini-3.6-flash\"\n",
+            "[agents.\"a b\"]\nmodel = \"gemini/gemini-3.6-flash\"\n",
+        ] {
+            assert!(Config::parse(&format!("{SAMPLE}\n{bad}")).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_project_cannot_add_named_agents() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".omx")).unwrap();
+        std::fs::write(
+            dir.path().join(".omx/config.toml"),
+            "[agents.cheap]\nmodel = \"openai/gpt-4o-mini\"\n[settings]\npair = [\"cheap\", \"cheap2\"]\n",
+        )
+        .unwrap();
+        let c = Config::parse(SAMPLE).unwrap();
+        let (p, ignored) = c.with_project(dir.path()).unwrap();
+        assert!(p.named_agents().is_empty() && p.settings.pair.is_empty());
+        assert_eq!(ignored.len(), 2, "{ignored:?}");
     }
 
     #[test]
