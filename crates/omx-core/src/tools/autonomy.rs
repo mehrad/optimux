@@ -579,9 +579,29 @@ pub fn is_read_only(command: &str) -> bool {
     !segs.is_empty() && segs.iter().all(|w| segment_reads(w))
 }
 
+/// Variables that may be set before a reader: they change formatting only.
+/// Others (PATH, GIT_PAGER, GIT_EXTERNAL_DIFF, LD_PRELOAD...) can make a
+/// reader run code.
+const SAFE_VARS: &[&str] = &[
+    "LC_ALL",
+    "LC_COLLATE",
+    "LC_CTYPE",
+    "LANG",
+    "LANGUAGE",
+    "TZ",
+    "NO_COLOR",
+    "COLUMNS",
+    "TERM",
+    "GREP_COLORS",
+];
+
 fn segment_reads(words: &[String]) -> bool {
     let mut i = 0;
     while i < words.len() && is_assignment(&words[i]) {
+        let var = words[i].split('=').next().unwrap_or("");
+        if !SAFE_VARS.contains(&var) {
+            return false;
+        }
         i += 1;
     }
     let Some(first) = words.get(i) else {
@@ -608,25 +628,46 @@ fn segment_reads(words: &[String]) -> bool {
             let print = PRINT.get_or_init(|| {
                 Regex::new(r"^(\$|[0-9]+(,([0-9]+|\$))?)p(;(\$|[0-9]+(,([0-9]+|\$))?)p)*$").unwrap()
             });
-            // only `sed -n '<lines>p' files`
+            // only `sed -n '<lines>p' files`; -e/-f could add a `w` command
             has("-n")
-                && !args
-                    .iter()
-                    .any(|a| a.starts_with("-i") || a == "--in-place")
+                && !args.iter().any(|a| {
+                    a.starts_with("-i")
+                        || a.starts_with("--in-place")
+                        || a.starts_with("-e")
+                        || a.starts_with("--expression")
+                        || a.starts_with("-f")
+                        || a.starts_with("--file")
+                })
                 && args
                     .iter()
                     .find(|a| !a.starts_with('-'))
                     .is_some_and(|s| print.is_match(s))
         }
-        "sort" => !args
+        "sort" => !args.iter().any(|a| {
+            a.starts_with("-o") || a.starts_with("--output") || a.starts_with("--compress-program")
+        }),
+        // these run a program given as an argument
+        "rg" => !args.iter().any(|a| a.starts_with("--pre")),
+        "ag" => !args.iter().any(|a| a.starts_with("--pager")),
+        // tree -o FILE writes; date -s sets the clock; file -C writes magic.mgc
+        "tree" => !args.iter().any(|a| a.starts_with("-o")),
+        "date" => !args
             .iter()
-            .any(|a| a.starts_with("-o") || a.starts_with("--output")),
+            .any(|a| a.starts_with("-s") || a.starts_with("--set")),
+        "file" => !args.iter().any(|a| a == "-C" || a == "--compile"),
         // `uniq in out` writes `out`
         "uniq" => args.iter().filter(|a| !a.starts_with('-')).count() <= 1,
         "git" => {
+            // `git -c core.pager=CMD` (or --config-env) can run anything
+            if args
+                .iter()
+                .any(|a| a == "-c" || a.starts_with("--config-env") || a.starts_with("--exec-path"))
+            {
+                return false;
+            }
             let mut j = 0;
             while j < args.len() && args[j].starts_with('-') {
-                j += if ["-C", "-c", "--git-dir", "--work-tree"].contains(&args[j].as_str()) {
+                j += if ["-C", "--git-dir", "--work-tree"].contains(&args[j].as_str()) {
                     2
                 } else {
                     1
@@ -636,7 +677,14 @@ fn segment_reads(words: &[String]) -> bool {
                 return false;
             };
             let rest = &args[j + 1..];
-            if !GIT_READERS.contains(&sub) || rest.iter().any(|a| a.starts_with("--output")) {
+            if !GIT_READERS.contains(&sub)
+                || rest.iter().any(|a| {
+                    a.starts_with("--output")
+                        || a.starts_with("--open-files-in-pager")
+                        || (sub == "grep" && a.starts_with("-O"))
+                        || a == "--ext-diff"
+                })
+            {
                 return false;
             }
             // `git branch` lists; with a name or -d/-m/-c it changes branches
@@ -924,6 +972,20 @@ mod tests {
             "ls | xargs rm",
             "cat a | sh",
             "$CMD",
+            "GIT_PAGER='sh -c x' git log",
+            "PATH=./bin; ls",
+            "git -c core.pager=x log",
+            "git grep -Ovim foo",
+            "git diff --ext-diff",
+            "rg --pre=./x foo",
+            "ag --pager x foo",
+            "sort --compress-program=x a",
+            "tree -o out.txt",
+            "sed -n --in-place=bak 1p f",
+            "sed -n -e '1w out' 1p",
+            "date -s 2020-01-01",
+            "file -C -m magic",
+            "diff <(rm x) y",
         ] {
             assert!(!is_read_only(cmd), "{cmd:?}");
         }

@@ -1041,6 +1041,66 @@ mod tests {
     }
 
     #[test]
+    fn answering_a_allows_the_rest_of_the_task_but_not_the_hard_limits() {
+        let mut h = hub_with(2);
+        let ask = |c: &str, why: &str| {
+            Question::Approve(OwnedAsk::Command {
+                command: c.into(),
+                why: why.into(),
+                outside: vec![],
+            })
+        };
+        let (tx1, mut rx1) = oneshot::channel();
+        let (tx2, mut rx2) = oneshot::channel();
+        let (tx3, mut rx3) = oneshot::channel();
+        send(
+            &mut h,
+            AgentMsg::Ask(1, ask("cargo test", "Supervised: …"), tx1),
+        );
+        send(&mut h, AgentMsg::Ask(2, ask("make", "Supervised: …"), tx2));
+        send(
+            &mut h,
+            AgentMsg::Ask(1, ask("cargo fmt", "Supervised: …"), tx3),
+        );
+        assert!(
+            h.prompt()
+                .unwrap()
+                .placeholder
+                .contains("a to allow the rest")
+        );
+        assert!(h.is_answer("a"));
+        h.answer("a");
+        assert_eq!(rx1.try_recv().unwrap(), Reply::Answer(Answer::Approve));
+        assert_eq!(
+            rx3.try_recv().unwrap(),
+            Reply::Answer(Answer::Approve),
+            "waiting one too"
+        );
+        assert!(rx2.try_recv().is_err(), "another agent still asks");
+        assert_eq!(
+            h.prompt().unwrap().lines[0].0,
+            "#2 complex wants to run: make"
+        );
+        // later ordinary questions go ahead; hard limits still ask
+        let (tx4, mut rx4) = oneshot::channel();
+        send(
+            &mut h,
+            AgentMsg::Ask(1, ask("cargo build", "Supervised: …"), tx4),
+        );
+        assert_eq!(rx4.try_recv().unwrap(), Reply::Answer(Answer::Approve));
+        let (tx5, _rx5) = oneshot::channel();
+        send(
+            &mut h,
+            AgentMsg::Ask(1, ask("rm -rf x", "Always asked: it deletes."), tx5),
+        );
+        h.answer("y"); // #2's make
+        let p = h.prompt().unwrap();
+        assert_eq!(p.lines[0].0, "#1 simple wants to run: rm -rf x");
+        assert!(!p.placeholder.contains("a to allow"));
+        assert!(!h.is_answer("a"));
+    }
+
+    #[test]
     fn stopping_drops_its_questions_and_later_messages() {
         let mut h = hub_with(1);
         let (tx, mut rx) = oneshot::channel();
