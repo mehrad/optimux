@@ -81,6 +81,16 @@ pub const COMMANDS: &[Command] = &[
         what: "route each message again",
     },
     Command {
+        name: "/mode",
+        args: "[supervised|checkpointed|auto]",
+        what: "how much runs without asking (saved)",
+    },
+    Command {
+        name: "/mode reads",
+        args: "on|off",
+        what: "read-only commands (ls, cat, grep…) go ahead without asking",
+    },
+    Command {
         name: "/agents",
         args: "",
         what: "the background agents of this chat",
@@ -667,7 +677,15 @@ pub async fn run(app: &mut App) -> Result<()> {
             "  {} {}   {}",
             teal.apply_to(format!("{:<10}", "Mode")),
             config.settings.autonomy.as_str(),
-            style.dim(mode_what(config.settings.autonomy))
+            style.dim(&format!(
+                "{}{}",
+                mode_what(config.settings.autonomy),
+                if config.settings.auto_read {
+                    "; read-only commands go ahead"
+                } else {
+                    ""
+                }
+            ))
         );
         println!(
             "\n  {}",
@@ -693,6 +711,7 @@ pub async fn run(app: &mut App) -> Result<()> {
     // the editor, until it can't read this terminal; then the plain prompt
     let mut editor_on = tty;
     let mut hub = Hub::new();
+    hub.set_root(&project.root.display().to_string());
     let db = app.loaded.paths.db();
     loop {
         let mut read = None;
@@ -818,6 +837,85 @@ pub async fn run(app: &mut App) -> Result<()> {
             }
             "/help" => {
                 println!("{}", help());
+                continue;
+            }
+            "/mode" => {
+                use omx_core::config::Autonomy;
+                let s = &mut app.loaded.config.settings;
+                let changed = match arg.split_whitespace().collect::<Vec<_>>().as_slice() {
+                    [] => false,
+                    ["reads", v] if matches!(*v, "on" | "off") => {
+                        s.auto_read = *v == "on";
+                        true
+                    }
+                    [level] => {
+                        match Autonomy::parse(level) {
+                            Some(a) => {
+                                s.autonomy = a;
+                                true
+                            }
+                            None => {
+                                println!(
+                                "{}",
+                                style.warn("Use /mode supervised|checkpointed|auto or /mode reads on|off.")
+                            );
+                                continue;
+                            }
+                        }
+                    }
+                    _ => {
+                        println!(
+                            "{}",
+                            style.warn(
+                                "Use /mode supervised|checkpointed|auto or /mode reads on|off."
+                            )
+                        );
+                        continue;
+                    }
+                };
+                if changed {
+                    if let Err(e) = crate::setup::save(app) {
+                        println!("{}", style.warn(&format!("Not saved: {e}")));
+                    }
+                    let (c, _) = app.effective_config()?;
+                    config = c;
+                    (provider, mask, env) = runtime(app, &config);
+                }
+                let s = &config.settings;
+                println!(
+                    "{}",
+                    style.dim(&format!(
+                        "· Mode: {}: {}.",
+                        s.autonomy.as_str(),
+                        mode_what(s.autonomy)
+                    ))
+                );
+                println!(
+                    "{}",
+                    style.dim(&format!(
+                        "· Read-only commands: {}.",
+                        if s.auto_read {
+                            "go ahead without asking (/mode reads off to ask)"
+                        } else {
+                            "ask like the rest (/mode reads on to let them go ahead)"
+                        }
+                    ))
+                );
+                if !changed {
+                    let levels: Vec<&str> = Autonomy::ALL.iter().map(|a| a.as_str()).collect();
+                    println!(
+                        "{}",
+                        style.dim(&format!(
+                            "· Change it with /mode {} (auto = autonomous). Hard limits (deleting, installing, network, pushing, paths outside the project) always ask.",
+                            levels.join("|")
+                        ))
+                    );
+                } else if hub.running() > 0 {
+                    println!(
+                        "{}",
+                        style.dim("· Agents already at work keep their mode; answer a to let one go ahead.")
+                    );
+                }
                 continue;
             }
             "/usage" => {
@@ -973,6 +1071,7 @@ pub async fn run(app: &mut App) -> Result<()> {
                 project: &project,
                 omx_home: &home,
                 autonomy: config.settings.autonomy,
+                auto_read: config.settings.auto_read,
                 command_env: &env,
                 command_timeout: config.settings.command_timeout,
                 mask: &mask,

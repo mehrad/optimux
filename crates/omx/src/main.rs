@@ -9,6 +9,7 @@ mod editor;
 mod github_cmd;
 mod init_cmd;
 mod memory_cmd;
+mod render;
 mod setup;
 mod usage_cmd;
 mod wizard;

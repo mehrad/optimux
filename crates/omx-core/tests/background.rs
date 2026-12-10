@@ -90,6 +90,7 @@ fn ctx(env: &AgentEnv) -> Ctx<'_> {
             project: &env.project,
             omx_home: &env.omx_home,
             autonomy: env.config.settings.autonomy,
+            auto_read: env.config.settings.auto_read,
             command_env: &env.command_env,
             command_timeout: 10,
             mask: &env.mask,

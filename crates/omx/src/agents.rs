@@ -69,6 +69,10 @@ pub struct Agent {
     text: String,
     pub report: Option<Report>,
     handle: Option<JoinHandle<()>>,
+    /// The command that runs now, shown as a step when it is done.
+    running: Option<String>,
+    /// The user answered "a": its ordinary approvals go ahead.
+    auto: bool,
 }
 
 impl Agent {
@@ -76,11 +80,15 @@ impl Agent {
         self.ended.unwrap_or_else(|| self.started.elapsed())
     }
 
-    fn flush_text(&mut self) {
+    /// Move the answer text so far to the log; returns it.
+    fn flush_text(&mut self) -> String {
         let t = std::mem::take(&mut self.text);
-        if !t.trim().is_empty() {
-            self.log.push(t.trim_end().to_string());
+        if t.trim().is_empty() {
+            return String::new();
         }
+        let t = t.trim().to_string();
+        self.log.push(t.clone());
+        t
     }
 }
 
@@ -99,6 +107,28 @@ pub struct Hub {
     questions: VecDeque<Pending>,
     out: Vec<(String, Tint)>,
     asked: u64,
+    /// The project folder: paths in it are shown relative.
+    root: String,
+}
+
+/// Lines of an agent's thinking-out-loud (its plan) shown as it works.
+const NOTE_LINES: usize = 8;
+
+/// What a command's output came to: "12 lines", "no output", "exit 1".
+fn outcome(r: &omx_core::tools::ExecResult) -> (String, bool) {
+    if let Some(s) = &r.stopped {
+        return (format!("stopped ({s})"), false);
+    }
+    if r.exit_code != 0 {
+        return (format!("exit {}", r.exit_code), false);
+    }
+    let n = r.stdout.trim_end().lines().count();
+    let s = match n {
+        0 => "no output".to_string(),
+        1 => "1 line".to_string(),
+        n => format!("{n} lines"),
+    };
+    (s, true)
 }
 
 /// "1m12s", "40s".
@@ -111,15 +141,7 @@ pub fn took(d: Duration) -> String {
     }
 }
 
-fn short(s: &str, chars: usize) -> String {
-    let one_line = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    if one_line.chars().count() <= chars {
-        one_line
-    } else {
-        let cut: String = one_line.chars().take(chars.saturating_sub(1)).collect();
-        format!("{cut}…")
-    }
-}
+use crate::render::short;
 
 fn tier_tint(tier: &str) -> Tint {
     if tier == "simple" {
@@ -139,7 +161,13 @@ impl Hub {
             questions: VecDeque::new(),
             out: Vec::new(),
             asked: 0,
+            root: String::new(),
         }
+    }
+
+    /// The project folder, so steps show paths relative to it.
+    pub fn set_root(&mut self, root: &str) {
+        self.root = root.to_string();
     }
 
     /// The number the next agent gets.
@@ -172,6 +200,8 @@ impl Hub {
             text: String::new(),
             report: None,
             handle: None,
+            running: None,
+            auto: false,
         }
     }
 
@@ -197,23 +227,51 @@ impl Hub {
     fn apply(&mut self, msg: AgentMsg) {
         match msg {
             AgentMsg::Event(id, e) => {
+                let root = self.root.clone();
                 let Some(a) = self.agent(id) else { return };
                 if a.status == Status::Stopped {
                     return;
                 }
+                // what the chat shows of this step, as it happens
+                let mut shown: Vec<(String, Tint)> = Vec::new();
                 match e {
                     Event::Text(t) => a.text.push_str(&t),
                     Event::Reasoning(_) => {}
                     Event::ToolStarted(_) => {
-                        a.flush_text();
+                        let said = a.flush_text();
+                        let lines: Vec<&str> =
+                            said.lines().filter(|l| !l.trim().is_empty()).collect();
+                        for l in lines.iter().take(NOTE_LINES) {
+                            let l = l.replace("**", "").replace('`', "");
+                            shown.push((format!("#{id} ┊ {}", short(&l, 110)), Tint::Dim));
+                        }
+                        if lines.len() > NOTE_LINES {
+                            shown.push((
+                                format!("#{id} ┊ … {} more lines", lines.len() - NOTE_LINES),
+                                Tint::Dim,
+                            ));
+                        }
                         a.steps += 1;
                     }
                     Event::Command(c) => {
                         a.flush_text();
-                        a.doing = format!("$ {c}");
+                        let (verb, target) = crate::render::step(&c, &root);
+                        a.doing = format!("{verb} {target}");
+                        a.running = Some(c.clone());
                         a.log.push(format!("$ {c}"));
                     }
                     Event::CommandDone(r) => {
+                        if let Some(c) = a.running.take() {
+                            let (verb, target) = crate::render::step(&c, &root);
+                            let (what, ok) = outcome(&r);
+                            shown.push((
+                                format!(
+                                    "#{id} {} {verb:<6} {target} · {what}",
+                                    if ok { "●" } else { "✗" }
+                                ),
+                                if ok { Tint::Dim } else { Tint::Yellow },
+                            ));
+                        }
                         let mut out = r.stdout.trim_end().to_string();
                         if !r.stderr.trim().is_empty() {
                             out.push('\n');
@@ -234,25 +292,40 @@ impl Hub {
                     Event::FileChanged { label, diff } => {
                         a.flush_text();
                         a.doing = label.clone();
+                        shown.push((format!("#{id} {label}"), Tint::Green));
                         a.log.push(label);
                         a.log.extend(diff.lines().map(|l| format!("  {l}")));
                     }
                     Event::ToolError(t) => {
                         a.flush_text();
+                        a.running = None;
+                        shown.push((format!("#{id} ! {}", short(&t, 110)), Tint::Yellow));
                         a.log.push(format!("! {t}"));
                     }
-                    Event::MemorySaved(s) => a.log.push(format!("Memory saved ({}).", s.as_str())),
+                    Event::MemorySaved(s) => {
+                        shown.push((format!("#{id} ● memory saved ({})", s.as_str()), Tint::Dim));
+                        a.log.push(format!("Memory saved ({}).", s.as_str()))
+                    }
                     Event::Note(n) => {
                         a.flush_text();
                         a.log.push(format!("· {n}"));
                     }
-                    Event::Done => a.flush_text(),
+                    Event::Done => {
+                        a.flush_text();
+                    }
                 }
+                self.out.extend(shown);
             }
             AgentMsg::Ask(id, question, reply) => {
                 let Some(a) = self.agent(id) else { return };
                 if a.status == Status::Stopped {
                     return; // dropping `reply` answers no
+                }
+                if a.auto && ordinary(&question) {
+                    // the user said "a": allowed without asking again
+                    a.log.push("· allowed (you said a)".into());
+                    let _ = reply.send(Reply::Answer(Answer::Approve));
+                    return;
                 }
                 a.status = Status::Waiting;
                 self.asked += 1;
@@ -325,6 +398,12 @@ impl Hub {
         let a = self.agents.iter().find(|a| a.id == p.id)?;
         let who = format!("#{} {}", a.id, a.tier);
         let mut lines = Vec::new();
+        let approve_hint = if ordinary(&p.question) {
+            "y to allow · a to allow the rest of this task · n to refuse · n <why> to say why"
+        } else {
+            "y to allow · n to refuse · n <why> to say why"
+        }
+        .to_string();
         let placeholder = match &p.question {
             Question::Approve(OwnedAsk::Command {
                 command,
@@ -339,7 +418,7 @@ impl Hub {
                     ));
                 }
                 lines.push((why.clone(), Tint::Dim));
-                "y to allow · n to refuse · n <why> to say why".to_string()
+                approve_hint
             }
             Question::Approve(OwnedAsk::File { label, diff, why }) => {
                 lines.push((
@@ -368,7 +447,7 @@ impl Hub {
                     ));
                 }
                 lines.push((why.clone(), Tint::Dim));
-                "y to allow · n to refuse · n <why> to say why".to_string()
+                approve_hint
             }
             Question::StepLimit { model, steps, alt } => {
                 lines.push((
@@ -404,7 +483,9 @@ impl Hub {
         let lower = text.trim().to_lowercase();
         match &p.question {
             Question::Approve(_) => {
-                matches!(lower.as_str(), "" | "y" | "yes" | "n" | "no") || refusal(&lower).is_some()
+                matches!(lower.as_str(), "" | "y" | "yes" | "n" | "no")
+                    || (matches!(lower.as_str(), "a" | "all") && ordinary(&p.question))
+                    || refusal(&lower).is_some()
             }
             Question::StepLimit { .. } => {
                 matches!(
@@ -423,6 +504,7 @@ impl Hub {
         };
         let t = text.trim();
         let lower = t.to_lowercase();
+        let mut auto = false;
         let (reply, said) = match &p.question {
             Question::Approve(ask) => {
                 let what = match ask {
@@ -431,6 +513,14 @@ impl Hub {
                 };
                 match lower.as_str() {
                     "y" | "yes" => (Reply::Answer(Answer::Approve), format!("allowed: {what}")),
+                    "a" | "all" if ordinary(&p.question) => {
+                        auto = true;
+                        (
+                            Reply::Answer(Answer::Approve),
+                            "allowed, and the rest of this task goes ahead (the hard limits still ask)"
+                                .to_string(),
+                        )
+                    }
                     _ => match refusal(t) {
                         Some(why) if !why.is_empty() => (
                             Reply::Answer(Answer::Reject(why.to_string())),
@@ -464,7 +554,24 @@ impl Hub {
         };
         let _ = p.reply.send(reply);
         let id = p.id;
-        self.out.push((format!("· #{id} {said}"), Tint::Dim));
+        // a plain "y" shows as the step itself; the rest is said here
+        if !said.starts_with("allowed: ") {
+            self.out.push((format!("· #{id} {said}"), Tint::Dim));
+        }
+        if auto {
+            // its other ordinary questions waiting are allowed too
+            let (mine, rest): (VecDeque<Pending>, VecDeque<Pending>) =
+                std::mem::take(&mut self.questions)
+                    .into_iter()
+                    .partition(|q| q.id == id && ordinary(&q.question));
+            self.questions = rest;
+            for q in mine {
+                let _ = q.reply.send(Reply::Answer(Answer::Approve));
+            }
+            if let Some(a) = self.agent(id) {
+                a.auto = true;
+            }
+        }
         let still_asking = self.questions.iter().any(|q| q.id == id);
         if let Some(a) = self.agent(id) {
             a.log.push(format!("· you: {said}"));
@@ -608,6 +715,16 @@ impl Hub {
     }
 }
 
+/// An approval that isn't one of the hard limits (those always ask).
+fn ordinary(q: &Question) -> bool {
+    let why = match q {
+        Question::Approve(OwnedAsk::Command { why, .. }) => why,
+        Question::Approve(OwnedAsk::File { why, .. }) => why,
+        _ => return false,
+    };
+    !why.starts_with("Always asked")
+}
+
 /// The reason in "n <why>" or "no, <why>" (None: not a refusal with one).
 fn refusal(text: &str) -> Option<&str> {
     let lower = text.to_lowercase();
@@ -632,7 +749,7 @@ fn report_lines(a: &Agent) -> Vec<(String, Tint)> {
         _ => "failed",
     };
     let head = format!(
-        "── #{} {} · {} · {} steps · ${:.4}{} · {}",
+        "╭─ #{} {} · {} · {} steps · ${:.4}{} · {}",
         a.id,
         a.tier,
         word,
@@ -660,9 +777,16 @@ fn report_lines(a: &Agent) -> Vec<(String, Tint)> {
             .cloned()
             .unwrap_or_else(|| "(no report)".into())
     };
-    lines.extend(body.lines().map(|l| (l.to_string(), Tint::Plain)));
+    let body = crate::render::markdown(body.trim());
+    lines.extend(body.into_iter().map(|(l, t)| {
+        if l.is_empty() {
+            ("│".to_string(), Tint::Dim)
+        } else {
+            (format!("│ {l}"), t)
+        }
+    }));
     lines.push((
-        format!("   /agent {} shows everything it did", a.id),
+        format!("╰─ /agent {} shows everything it did", a.id),
         Tint::Dim,
     ));
     lines
@@ -691,6 +815,8 @@ mod tests {
                 text: String::new(),
                 report: None,
                 handle: None,
+                running: None,
+                auto: false,
             });
         }
         h
@@ -733,7 +859,7 @@ mod tests {
         assert!(
             panel[0]
                 .0
-                .starts_with("◓ #1 simple · task 1 · $ cargo test · 0s"),
+                .starts_with("◓ #1 simple · task 1 · Run cargo test · 0s"),
             "{panel:?}"
         );
         let log = h.detail(1).unwrap();
@@ -741,6 +867,15 @@ mod tests {
         assert_eq!(
             &text[2..],
             ["Plan: 1. test", "$ cargo test", "  ok", "  exit 1"]
+        );
+        // the chat sees the plan and one line per step as they happen
+        let out: Vec<(String, Tint)> = h.take_output();
+        assert_eq!(
+            out,
+            [
+                ("#1 ┊ Plan: 1. test".to_string(), Tint::Dim),
+                ("#1 ✗ Run    cargo test · exit 1".to_string(), Tint::Yellow),
+            ]
         );
         assert!(!h.drain(), "nothing new");
     }
@@ -818,10 +953,11 @@ mod tests {
         assert!(
             out[0]
                 .0
-                .starts_with("── #2 complex · done · 3 steps · $0.0123 · ")
+                .starts_with("╭─ #2 complex · done · 3 steps · $0.0123 · ")
         );
-        assert_eq!(out[1].0, "Fixed the tests.");
-        assert_eq!(out[2].0, "All pass.");
+        assert_eq!(out[1].0, "│ Fixed the tests.");
+        assert_eq!(out[2].0, "│ All pass.");
+        assert_eq!(out[3].0, "╰─ /agent 2 shows everything it did");
         let roster = h.roster(None);
         assert!(roster.contains("#2 complex (x/strong), done"), "{roster}");
         assert!(roster.contains("Report: Fixed the tests. All pass."));
