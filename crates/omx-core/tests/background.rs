@@ -91,6 +91,7 @@ fn ctx(env: &AgentEnv) -> Ctx<'_> {
             omx_home: &env.omx_home,
             autonomy: env.config.settings.autonomy,
             auto_read: env.config.settings.auto_read,
+            read_only: false,
             command_env: &env.command_env,
             command_timeout: 10,
             mask: &env.mask,
@@ -342,4 +343,119 @@ async fn two_agents_run_at_once_and_a_stopped_one_is_marked() {
         )
         .unwrap();
     assert_eq!((kind.as_str(), outcome.as_str()), ("agent", "stopped"));
+}
+
+const CLAUDE: &str = "anthropic/claude-opus-5-5";
+const GPT: &str = "openai/gpt-5.5";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pair_runs_two_named_agents_at_once_and_only_the_first_changes_things() {
+    let w = world(|c| {
+        for (name, model) in [("claude", CLAUDE), ("gpt", GPT)] {
+            c.agents.insert(
+                name.into(),
+                AgentProfile {
+                    model: model.into(),
+                    ..Default::default()
+                },
+            );
+        }
+    });
+    let mut store = Store::open(&w.env.db).unwrap();
+    let p = &w.provider;
+    // the writer changes a file; the reviewer tries to and is refused, then reads
+    p.tool_call(
+        CLAUDE,
+        "a1",
+        "execute_bash",
+        json!({"command": "echo hi > out.txt"}),
+    );
+    p.text(CLAUDE, "Wrote out.txt.");
+    p.tool_call(
+        GPT,
+        "b1",
+        "write_file",
+        json!({"path": "x.txt", "content": "no"}),
+    );
+    p.tool_call(GPT, "b2", "execute_bash", json!({"command": "touch y.txt"}));
+    p.tool_call(GPT, "b3", "execute_bash", json!({"command": "ls -la"}));
+    p.text(GPT, "Review: looks fine.");
+
+    let session = Session::new("s1");
+    let c = ctx(&w.env);
+    let pair = w
+        .env
+        .config
+        .pair_profiles(&["claude".into(), "gpt".into()])
+        .unwrap();
+    let mut begs = Vec::new();
+    for (name, model) in &pair {
+        begs.push(
+            tiers::begin_named(&c, &mut store, &session, "add out.txt", name, model).unwrap(),
+        );
+    }
+    assert_eq!(
+        begs.iter()
+            .map(|b| (b.role(), b.model()))
+            .collect::<Vec<_>>(),
+        [("complex·claude", CLAUDE), ("complex·gpt", GPT)]
+    );
+    begs[1].review = true;
+    let mut begs = begs.into_iter();
+    let (tx1, mut rx1) = mpsc::unbounded_channel();
+    let (tx2, mut rx2) = mpsc::unbounded_channel();
+    background::spawn(w.env.clone(), 1, session.clone(), begs.next().unwrap(), tx1);
+    background::spawn(w.env.clone(), 2, session.clone(), begs.next().unwrap(), tx2);
+    let ((_, asked1, r1), (events2, asked2, r2)) = tokio::join!(
+        run_until_done(&mut rx1, |_| Reply::Answer(Answer::Approve)),
+        run_until_done(&mut rx2, |q| panic!("a reviewer asks nothing: {q:?}")),
+    );
+
+    assert_eq!(asked1.len(), 1);
+    assert!(asked2.is_empty());
+    assert_eq!(
+        (r1.outcome.as_str(), r1.tier.as_str(), r1.model.as_str()),
+        ("ok", "complex·claude", CLAUDE)
+    );
+    assert_eq!(
+        (r2.outcome.as_str(), r2.tier.as_str(), r2.model.as_str()),
+        ("ok", "complex·gpt", GPT)
+    );
+    assert_eq!(r2.text, "Review: looks fine.");
+    let root = &w.env.project.root;
+    assert!(root.join("out.txt").exists());
+    assert!(!root.join("x.txt").exists() && !root.join("y.txt").exists());
+    // the reviewer was refused twice without a question, and its read ran
+    let refused = events2
+        .iter()
+        .filter(|e| matches!(e, Event::ToolError(t) if t.starts_with("You are reviewing")))
+        .count();
+    assert_eq!(refused, 2);
+    assert!(events2.contains(&Event::Command("ls -la".into())));
+
+    // each called its own model, with its own name; the reviewer only had the shell
+    let calls = p.calls();
+    assert!(calls.iter().all(|c| c.model == CLAUDE || c.model == GPT));
+    let first = |m: &str| calls.iter().find(|c| c.model == m).unwrap();
+    let sys = &first(CLAUDE).messages[0].content;
+    assert!(
+        sys.contains("How you work (claude agent)") && sys.contains("numbered plan"),
+        "{sys}"
+    );
+    assert!(first(CLAUDE).tools.len() > 1);
+    let tools: Vec<&str> = first(GPT).tools.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(tools, ["execute_bash"]);
+    // usage splits per model, under each agent's name
+    let rows: Vec<(String, String)> = store
+        .conn()
+        .prepare("SELECT DISTINCT role, model FROM usage ORDER BY role")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        rows,
+        [("claude".into(), CLAUDE.into()), ("gpt".into(), GPT.into())]
+    );
 }

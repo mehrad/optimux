@@ -68,6 +68,8 @@ Commands inside the chat. At a terminal, typing `/` opens a menu of them that na
 | `/agents` | The background agents of this chat: what each works on, its status, steps and cost |
 | `/agent <n>` | Everything agent n did (commands, output, diffs) and its report |
 | `/stop <n\|all>` | Stop a background agent, or all of them |
+| `/pair [agent agent…] <task>` | Run one task on two (or more) named agents at once: the first makes the changes, the others only read and review |
+| `/compare <n> <n>` | The reports of agents n and n, one after the other |
 | `/simple [msg]`, `/complex [msg]` | Pin this chat to the cheap or the strong model |
 | `ultrathink` in a message | Send that message to the Complex model, thinking as hard as it can |
 | `/model <id>`, `/model auto` | Send every message to one model, or go back to routing |
@@ -117,6 +119,7 @@ max_steps_complex = 25
 confirm_auto_escalate = true   # ask before a stuck request moves to Complex
 command_timeout = 120
 background_agents = true       # at a terminal, tasks run as background agents
+# pair = ["claude", "gpt"]     # every complex task runs on these named agents (about twice the cost; off by default)
 
 # How each tier's agent works (all optional; omx has a default for each)
 [agents.simple]
@@ -126,6 +129,15 @@ tools = ["execute_bash", "edit_file", "write_file"]   # leave out for all tools
 [agents.complex]
 plan_first = true              # write a short plan before changing anything
 instructions = "Run cargo test before you report."   # replaces omx's default
+
+# Named agents, for /pair: each has its own model (one of [models]) and
+# otherwise works like the complex tier
+[agents.claude]
+model = "anthropic/claude-sonnet-5-5"
+
+[agents.gpt]
+model = "openai/gpt-5.5"        # any model id in [models]
+max_steps = 15
 
 [models."anthropic/claude-sonnet-5-5"]
 env_key = "ANTHROPIC_API_KEY"
@@ -141,7 +153,9 @@ output_cost_per_mtok = 15.0
 
 At every level omx asks before anything that publishes, deletes, installs, uses the network, changes the system, or touches paths outside the project.
 
-A project can have its own `.omx/config.toml`, which may set only `[routing]`, the step limits, `command_timeout`, and its agents' `max_steps`, `tools` and `plan_first` (not their `instructions`).
+A project can have its own `.omx/config.toml`, which may set only `[routing]`, the step limits, `command_timeout`, and its tier agents' `max_steps`, `tools` and `plan_first` (not their `instructions`). It can't add named agents or set `pair`: which paid models run side by side is up to you.
+
+**Pairs.** `/pair claude gpt <task>` starts agent #n on `claude` and #n+1 on `gpt`, without asking the Conductor. The first one makes the changes. The others are reviewers: they get only the shell, and only commands that read (`ls`, `cat`, `grep`, `git diff`…) inside the project run; anything else is refused without asking you. Each reports when it's done; `/compare n n+1` shows both reports. The panel and `/agents` show them as `complex·claude` and `complex·gpt`, and `/usage` splits the cost by model.
 
 ### Development
 
