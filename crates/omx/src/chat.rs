@@ -126,6 +126,16 @@ pub const COMMANDS: &[Command] = &[
         what: "calls, tokens, cost and savings across all projects",
     },
     Command {
+        name: "/report",
+        args: "[project|bench]",
+        what: "charts of routing, cost, savings and benchmark runs (30 days)",
+    },
+    Command {
+        name: "/bench",
+        args: "[model…]",
+        what: "measure the Conductor on the bundled prompts (costs a few cents)",
+    },
+    Command {
         name: "/memory",
         args: "",
         what: "show the memory sent to the model",
@@ -1031,6 +1041,29 @@ pub async fn run(app: &mut App) -> Result<()> {
             }
             "/usage" => {
                 crate::usage_cmd::run(app, arg == "project")?;
+                continue;
+            }
+            "/report" => {
+                let opts = crate::report_cmd::Opts {
+                    project: arg == "project",
+                    bench: arg == "bench",
+                    ..Default::default()
+                };
+                if let Err(e) = crate::report_cmd::run(app, &opts) {
+                    println!("{}", style.warn(&format!("{e:#}")));
+                }
+                continue;
+            }
+            "/bench" => {
+                // typing the command is the ask: no y/N
+                let opts = crate::bench_cmd::Opts {
+                    models: arg.split_whitespace().map(str::to_string).collect(),
+                    yes: true,
+                    ..Default::default()
+                };
+                if let Err(e) = crate::bench_cmd::run(app, opts).await {
+                    println!("{}", style.warn(&format!("{e:#}")));
+                }
                 continue;
             }
             "/new" => {

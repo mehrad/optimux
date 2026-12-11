@@ -5,7 +5,7 @@ use omx_core::usage::{self, Period, Totals};
 
 use crate::app::App;
 
-fn money(x: f64) -> String {
+pub fn money(x: f64) -> String {
     if x.abs() < 0.01 && x != 0.0 {
         format!("${x:.4}")
     } else {

@@ -58,6 +58,8 @@ Run `omx init`, or `/router setup` in a chat, at any time to go through the rout
 | `omx init` | Change the provider, its key, or the three models (the first `omx` run sets them up) |
 | `omx import [--from DIR] [--force]` | One-time copy from Optimux (`~/.optimux`) |
 | `omx usage [--project]` | Calls, tokens and cost for today, the last 7 days, this month and all time, plus savings |
+| `omx report [--project] [--days N] [--bench] [--json]` | Charts in the terminal: how requests were routed and escalated, cost per day against putting everything on the Complex model, cost by model, and routing benchmark runs |
+| `omx bench [--model M]… [--suite FILE] [--repeat N] [--yes] [--json]` | Measure the Conductor: send labelled prompts and score its picks (see [Measuring routing](#measuring-routing)) |
 | `omx memory show\|edit\|undo\|history\|export\|import` | Personal, professional and project memory, with every change versioned and undoable |
 | `omx github status\|login\|logout` | The GitHub sign-in omx uses for git |
 
@@ -82,6 +84,8 @@ Commands inside the chat. At a terminal, typing `/` opens a menu of them that na
 | `/new` | Start a new chat |
 | `/cost` | What this chat and this project cost, and what routing saved |
 | `/usage [project]` | Calls, tokens, cost and savings across all projects (or this one), like `omx usage` |
+| `/report [project\|bench]` | The charts of `omx report` for the last 30 days |
+| `/bench [model…]` | Run the routing benchmark on the Conductor (or the models given), like `omx bench --yes` |
 | `/memory` | Show the memory the model is given |
 | `/help`, `/exit` | Show the commands, or leave (Ctrl-D also leaves) |
 
@@ -96,6 +100,29 @@ When you send a task, the chat names the agent that took it (`Agent #2 (complex,
 - **Leaving:** if agents are still at work, Ctrl-D and `/exit` ask before stopping them.
 
 With scripted input, or with `background_agents = false` under `[settings]`, every request runs in the chat, one at a time, as before.
+
+#### Measuring routing
+
+`omx bench` sends each prompt of a labelled suite to the Conductor, the same call the chat makes, and scores what it picks: `chat`, `simple` or `complex`. Only the Conductor runs, so a run of the bundled suite (56 prompts) costs a few cents or less. It prints the estimate and asks before it starts; `--yes` skips the question.
+
+- **Score:** the share it got right, and two kinds of wrong: *under-routed* (complex work sent to the cheap model, a quality risk) and *over-routed* (easy work sent to the strong one, money spent for nothing). Also: answers that weren't the JSON asked for, cost, and p50/p95 time.
+- **Charts:** a confusion matrix (expected against picked), the share right by class, and the prompts it got wrong.
+- **Compare:** `--model` more than once runs each model on the same suite and shows them side by side. `omx report --bench` shows every run's accuracy over time, by Conductor.
+- **Your own suite:** `--suite FILE` takes a TOML file in the format of [`crates/omx-core/data/routing-bench.toml`](crates/omx-core/data/routing-bench.toml):
+
+  ```toml
+  name = "my suite"
+
+  [[case]]
+  id = "rename-everywhere"   # unique
+  expect = "complex"         # chat | simple | complex
+  prompt = "Rename the User type to Account everywhere"
+  tags = ["refactor"]        # optional
+  ```
+
+Runs are kept in `omx.db` (`--no-save` doesn't keep one). Their calls show in `omx usage` under the role `bench`, and are left out of savings.
+
+`omx report` draws with Unicode and color at a terminal, without color under `NO_COLOR`, and in plain ASCII when piped. `--json` gives the numbers behind it.
 
 ### Configuration
 
@@ -167,7 +194,7 @@ OMX_LIVE_TESTS=1 cargo test -p omx-core --test live_llm -- --nocapture --test-th
 
 The code is in two crates:
 
-- `crates/omx-core`: the engine (`config`, `store`, `llm`, `pricing`, `usage`, `router`, `providers`, `memory`, `tools`, `agent`, `tiers`, `github`, `import`)
+- `crates/omx-core`: the engine (`config`, `store`, `llm`, `pricing`, `usage`, `router`, `providers`, `memory`, `tools`, `agent`, `tiers`, `github`, `import`, `bench`, `report`)
 - `crates/omx`: the command-line program
 
 Model calls go through the [genai](https://crates.io/crates/genai) crate behind omx's own `Provider` trait (see [docs/rust-core/llm-spike.md](docs/rust-core/llm-spike.md)). Model prices come from LiteLLM's price list; `scripts/update-model-prices.py` refreshes the bundled copy.

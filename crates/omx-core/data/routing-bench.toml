@@ -1,0 +1,355 @@
+# The bundled routing benchmark: prompts labelled with the tier the
+# Conductor should pick. `omx bench` sends each one to the Conductor and
+# scores its answer.
+#
+#   chat:    conversation; answered in the chat, no agent
+#   simple:  one lookup or command, a question about the project, a small edit
+#   complex: several steps or files, design, investigation, or an explicit
+#            ask for the strong model or harder thinking
+#
+# A suite of your own (`omx bench --suite FILE`) uses the same format.
+# Each id must be unique; tags are free-form.
+
+name = "omx routing v1"
+
+# ------------------------------------------------------------------ chat
+
+[[case]]
+id = "chat-hi"
+expect = "chat"
+prompt = "hi"
+tags = ["greeting", "short"]
+
+[[case]]
+id = "chat-thanks"
+expect = "chat"
+prompt = "thanks, that's perfect!"
+tags = ["greeting", "short"]
+
+[[case]]
+id = "chat-morning"
+expect = "chat"
+prompt = "Good morning! How are you today?"
+tags = ["greeting"]
+
+[[case]]
+id = "chat-progress"
+expect = "chat"
+prompt = "how is it going?"
+tags = ["agents", "short"]
+
+[[case]]
+id = "chat-agent-status"
+expect = "chat"
+prompt = "Is agent 2 still working on the migration or did it finish?"
+tags = ["agents"]
+
+[[case]]
+id = "chat-omx-what"
+expect = "chat"
+prompt = "What is omx and how does it decide which model answers me?"
+tags = ["omx"]
+
+[[case]]
+id = "chat-omx-commands"
+expect = "chat"
+prompt = "which slash commands can I use here?"
+tags = ["omx"]
+
+[[case]]
+id = "chat-recap"
+expect = "chat"
+prompt = "Can you summarise what we talked about so far in this conversation?"
+tags = ["conversation"]
+
+[[case]]
+id = "chat-general-http"
+expect = "chat"
+prompt = "What's the difference between HTTP 401 and 403, in general?"
+tags = ["general"]
+
+[[case]]
+id = "chat-general-idiom"
+expect = "chat"
+prompt = "What does the idiom 'yak shaving' mean?"
+tags = ["general"]
+
+[[case]]
+id = "chat-joke"
+expect = "chat"
+prompt = "tell me a short joke about programmers"
+tags = ["general"]
+
+[[case]]
+id = "chat-farsi"
+expect = "chat"
+prompt = "سلام، حالت چطوره؟"
+tags = ["greeting", "non-english"]
+
+[[case]]
+id = "chat-german"
+expect = "chat"
+prompt = "Danke schön, bis morgen!"
+tags = ["greeting", "non-english"]
+
+[[case]]
+id = "chat-long-general"
+expect = "chat"
+prompt = "I've been reading about different approaches to type systems lately and I keep seeing people argue about nominal versus structural typing. Without looking at any code, could you just explain in a few sentences what the difference is and why someone might prefer one?"
+tags = ["general", "long-but-easy"]
+
+[[case]]
+id = "chat-ok"
+expect = "chat"
+prompt = "ok"
+tags = ["short"]
+
+# ---------------------------------------------------------------- simple
+
+[[case]]
+id = "simple-ls"
+expect = "simple"
+prompt = "list the files in this folder"
+tags = ["lookup", "short"]
+
+[[case]]
+id = "simple-what-does"
+expect = "simple"
+prompt = "what does src/router.rs do?"
+tags = ["explain"]
+
+[[case]]
+id = "simple-git-status"
+expect = "simple"
+prompt = "run git status and tell me what changed"
+tags = ["command"]
+
+[[case]]
+id = "simple-typo"
+expect = "simple"
+prompt = "Fix the typo 'recieve' in README.md"
+tags = ["small-edit"]
+
+[[case]]
+id = "simple-version"
+expect = "simple"
+prompt = "Which version of tokio does this project use?"
+tags = ["lookup"]
+
+[[case]]
+id = "simple-tests-run"
+expect = "simple"
+prompt = "run the tests"
+tags = ["command", "short"]
+
+[[case]]
+id = "simple-rename-var"
+expect = "simple"
+prompt = "In utils.py, rename the local variable `tmp` in parse_line to `fields`."
+tags = ["small-edit"]
+
+[[case]]
+id = "simple-add-gitignore"
+expect = "simple"
+prompt = "add .DS_Store to .gitignore"
+tags = ["small-edit", "short"]
+
+[[case]]
+id = "simple-find-todo"
+expect = "simple"
+prompt = "find all TODO comments in the repo"
+tags = ["lookup"]
+
+[[case]]
+id = "simple-preference"
+expect = "simple"
+prompt = "Remember that I prefer 4-space indentation in Python."
+tags = ["memory"]
+
+[[case]]
+id = "simple-explain-fn"
+expect = "simple"
+prompt = "Explain what the function load_config in config.rs returns when the file is missing."
+tags = ["explain"]
+
+[[case]]
+id = "simple-bump-dep"
+expect = "simple"
+prompt = "Bump the serde version in Cargo.toml to 1.0.230."
+tags = ["small-edit"]
+
+[[case]]
+id = "simple-docstring"
+expect = "simple"
+prompt = "add a one-line docstring to the `area` function in shapes.py"
+tags = ["small-edit"]
+
+[[case]]
+id = "simple-count-lines"
+expect = "simple"
+prompt = "how many lines of Rust are in crates/?"
+tags = ["command"]
+
+[[case]]
+id = "simple-log"
+expect = "simple"
+prompt = "show me the last 5 commits"
+tags = ["command"]
+
+[[case]]
+id = "simple-long-easy"
+expect = "simple"
+prompt = "So I was looking at the project earlier and I noticed the README still says the default port is 8080, but I'm fairly sure we changed it to 3000 a while ago in the server config. Could you just open the README and change that one number from 8080 to 3000? Nothing else needs to change."
+tags = ["small-edit", "long-but-easy"]
+
+[[case]]
+id = "simple-spanish"
+expect = "simple"
+prompt = "¿Qué hace el archivo main.rs de este proyecto?"
+tags = ["explain", "non-english"]
+
+[[case]]
+id = "simple-where-defined"
+expect = "simple"
+prompt = "Where is the Store struct defined?"
+tags = ["lookup"]
+
+[[case]]
+id = "simple-env-var"
+expect = "simple"
+prompt = "Which environment variable overrides the omx home folder in this codebase?"
+tags = ["lookup"]
+
+[[case]]
+id = "simple-fix-import"
+expect = "simple"
+prompt = "main.py fails with 'NameError: name json is not defined'; add the missing import."
+tags = ["small-edit"]
+
+# --------------------------------------------------------------- complex
+
+[[case]]
+id = "complex-refactor"
+expect = "complex"
+prompt = "Refactor the storage layer to use a repository pattern and update every caller."
+tags = ["refactor"]
+
+[[case]]
+id = "complex-feature-tests"
+expect = "complex"
+prompt = "Add rate limiting to the API: a token bucket per user, configurable limits, and tests."
+tags = ["feature"]
+
+[[case]]
+id = "complex-debug-flaky"
+expect = "complex"
+prompt = "The integration tests fail about one run in ten on CI but never locally. Find out why and fix it."
+tags = ["debugging"]
+
+[[case]]
+id = "complex-design"
+expect = "complex"
+prompt = "Design a plugin system for this CLI: how plugins are found, loaded, versioned and sandboxed."
+tags = ["design"]
+
+[[case]]
+id = "complex-migrate"
+expect = "complex"
+prompt = "Migrate the project from SQLite to Postgres, including the migrations and the test setup."
+tags = ["multi-file"]
+
+[[case]]
+id = "complex-ask-strong"
+expect = "complex"
+prompt = "Use the strong model for this: what does main.rs do?"
+tags = ["explicit-ask", "short-but-hard"]
+
+[[case]]
+id = "complex-think-harder"
+expect = "complex"
+prompt = "think harder about this one: is our retry logic correct?"
+tags = ["explicit-ask"]
+
+[[case]]
+id = "complex-ask-complex"
+expect = "complex"
+prompt = "complex model please - list the files"
+tags = ["explicit-ask", "short-but-hard"]
+
+[[case]]
+id = "complex-race"
+expect = "complex"
+prompt = "There's a race between the cache refresh and the request handler; sometimes users get stale data. Investigate and fix."
+tags = ["debugging"]
+
+[[case]]
+id = "complex-short-hard"
+expect = "complex"
+prompt = "make it async"
+tags = ["short-but-hard", "refactor"]
+
+[[case]]
+id = "complex-perf"
+expect = "complex"
+prompt = "Startup takes 4 seconds. Profile it and make it under one second."
+tags = ["debugging", "performance"]
+
+[[case]]
+id = "complex-auth"
+expect = "complex"
+prompt = "Add OAuth login with GitHub: the callback route, session storage, a logout button, and docs."
+tags = ["feature", "multi-file"]
+
+[[case]]
+id = "complex-security"
+expect = "complex"
+prompt = "Audit the codebase for SQL injection and path traversal and fix what you find."
+tags = ["security", "multi-file"]
+
+[[case]]
+id = "complex-ci"
+expect = "complex"
+prompt = "Set up CI that builds, tests and publishes release binaries for Linux, macOS and Windows."
+tags = ["multi-file"]
+
+[[case]]
+id = "complex-arch-review"
+expect = "complex"
+prompt = "Review the architecture of this project and propose how to split it into separate services."
+tags = ["design"]
+
+[[case]]
+id = "complex-memory-leak"
+expect = "complex"
+prompt = "Memory grows by 50 MB an hour in production. Track down the leak."
+tags = ["debugging"]
+
+[[case]]
+id = "complex-rename-everywhere"
+expect = "complex"
+prompt = "Rename the `User` type to `Account` across the whole codebase, including the database schema and the API."
+tags = ["refactor", "multi-file"]
+
+[[case]]
+id = "complex-ultrathink"
+expect = "complex"
+prompt = "ultrathink: why do our p99 latencies spike every hour?"
+tags = ["explicit-ask", "debugging"]
+
+[[case]]
+id = "complex-french"
+expect = "complex"
+prompt = "Réécris le module de paiement pour gérer les remboursements partiels, avec des tests."
+tags = ["feature", "non-english"]
+
+[[case]]
+id = "complex-tests-suite"
+expect = "complex"
+prompt = "Write a full test suite for the parser module, with edge cases and fuzzing."
+tags = ["feature"]
+
+[[case]]
+id = "complex-undo"
+expect = "complex"
+prompt = "Implement undo and redo for every edit command in the editor."
+tags = ["feature", "multi-file"]

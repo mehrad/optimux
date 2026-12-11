@@ -8,6 +8,7 @@
 
 pub mod agent;
 pub mod background;
+pub mod bench;
 pub mod config;
 pub mod error;
 pub mod github;
@@ -20,6 +21,7 @@ pub mod pricing;
 pub mod project;
 pub mod prompt;
 pub mod providers;
+pub mod report;
 pub mod router;
 pub mod security;
 pub mod store;
