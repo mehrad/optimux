@@ -271,6 +271,9 @@ impl Style {
 /// Reads answers from stdin; prints events to stdout.
 pub struct TerminalUi {
     style: Style,
+    /// Answer text with its ```chart blocks drawn.
+    charts: crate::render::ChartStream,
+    palette: crate::plot::Palette,
     /// Text printed on the current line (so a note starts on a new one).
     mid_line: bool,
     in_reasoning: bool,
@@ -280,12 +283,30 @@ impl TerminalUi {
     pub fn new() -> Self {
         TerminalUi {
             style: Style::new(),
+            charts: crate::render::ChartStream::new(),
+            palette: crate::plot::Palette::detect(),
             mid_line: false,
             in_reasoning: false,
         }
     }
 
+    /// Print what the chart stream still holds (the answer paused or ended).
+    fn flush_charts(&mut self) {
+        let rest = self.charts.finish(crate::plot::term_width(), &self.palette);
+        self.print_answer(&rest);
+    }
+
+    fn print_answer(&mut self, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        print!("{s}");
+        self.mid_line = !s.ends_with('\n');
+        let _ = std::io::stdout().flush();
+    }
+
     fn newline(&mut self) {
+        self.flush_charts();
         if self.mid_line {
             println!();
             self.mid_line = false;
@@ -329,9 +350,10 @@ impl Ui for TerminalUi {
                     self.in_reasoning = false;
                     self.newline();
                 }
-                print!("{t}");
-                self.mid_line = !t.ends_with('\n');
-                let _ = std::io::stdout().flush();
+                let shown = self
+                    .charts
+                    .feed(&t, crate::plot::term_width(), &self.palette);
+                self.print_answer(&shown);
             }
             Event::Reasoning(t) => {
                 if !self.in_reasoning {

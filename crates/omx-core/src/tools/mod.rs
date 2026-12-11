@@ -27,7 +27,14 @@ pub const EXECUTE_BASH: &str = "execute_bash";
 pub const WRITE_FILE: &str = "write_file";
 pub const EDIT_FILE: &str = "edit_file";
 pub const UPDATE_MEMORY: &str = "update_memory";
-pub const KNOWN_TOOLS: [&str; 4] = [EXECUTE_BASH, WRITE_FILE, EDIT_FILE, UPDATE_MEMORY];
+pub const OMX_STATS: &str = "omx_stats";
+pub const KNOWN_TOOLS: [&str; 5] = [
+    EXECUTE_BASH,
+    WRITE_FILE,
+    EDIT_FILE,
+    UPDATE_MEMORY,
+    OMX_STATS,
+];
 
 /// The tool definitions sent to the executor models.
 pub fn specs() -> Vec<ToolSpec> {
@@ -93,6 +100,22 @@ pub fn specs() -> Vec<ToolSpec> {
                     "content": {"type": "string", "description": "The note to add."},
                 },
                 "required": ["scope", "content"],
+            }),
+        },
+        ToolSpec {
+            name: OMX_STATS.into(),
+            description: "Read omx's own numbers: model calls and cost per day, cost by model, what the same work \
+                          would have cost all on the Complex model (savings), how requests were routed and \
+                          escalated, and routing benchmark runs. Only reads; never asks the user. Use it when the \
+                          user asks about their usage, cost, savings, routing or benchmarks, then answer (with a \
+                          chart block when it helps)."
+                .into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "days": {"type": "integer", "description": "How many days back, 1 to 365 (default 30)."},
+                    "project": {"type": "boolean", "description": "Only this project (default: all projects)."},
+                },
             }),
         },
     ]
@@ -256,6 +279,7 @@ pub async fn dispatch(
                 }
             }
         }
+        OMX_STATS => omx_stats(env, store, ui, &args),
         UPDATE_MEMORY => save_memory(
             env,
             store,
@@ -266,6 +290,51 @@ pub async fn dispatch(
         other => format!(
             "Error: no tool named '{other}' exists. Answer directly using the CURRENT PROJECT CONTEXT."
         ),
+    }
+}
+
+/// omx's usage, routing and benchmark numbers (see [`crate::report`]), as
+/// compact JSON for the model. Reads only, so it never asks.
+fn omx_stats(env: &ToolEnv<'_>, store: &Store, ui: &mut dyn Ui, args: &Value) -> String {
+    let days = args
+        .get("days")
+        .and_then(Value::as_u64)
+        .unwrap_or(30)
+        .clamp(1, 365) as u32;
+    let project = args
+        .get("project")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    // the config gives the prices that savings need; without one there are
+    // no prices, and the numbers say so (cost null)
+    let config = crate::config::Loaded::load(crate::paths::Paths::new(env.omx_home))
+        .ok()
+        .and_then(|l| l.config.with_project(&env.project.root).ok())
+        .map(|(c, _)| c)
+        .unwrap_or_default();
+    let key = project.then_some(env.project.key.as_str());
+    ui.event(Event::Note(format!(
+        "Reading omx's numbers: the last {days} days{}",
+        if project { ", this project" } else { "" }
+    )));
+    match crate::report::build(store, &config, key, days, crate::store::now()) {
+        Ok(mut r) => {
+            // the latest runs are enough to talk about
+            let keep = r.bench_runs.len().saturating_sub(20);
+            r.bench_runs.drain(..keep);
+            let mut v = serde_json::to_value(&r).unwrap_or(Value::Null);
+            v["complex_model"] = json!(config.routing.complex);
+            v["note"] = json!(
+                "Money is in US dollars. spent/reference: the calls whose prices are known, and what they would \
+                 have cost on complex_model. A model without a price adds calls but no cost."
+            );
+            v.to_string()
+        }
+        Err(e) => {
+            let note = format!("omx's numbers couldn't be read: {e}");
+            ui.event(Event::ToolError(note.clone()));
+            note
+        }
     }
 }
 
@@ -444,6 +513,56 @@ mod tests {
     fn declined_notes() {
         assert!(declined_note("to run this command", "").contains("Don't run it again"));
         assert!(declined_note("to run this command", "use pnpm").contains("said: \"use pnpm\""));
+    }
+
+    struct Quiet(Vec<Event>);
+
+    #[async_trait]
+    impl Ui for Quiet {
+        fn event(&mut self, e: Event) {
+            self.0.push(e);
+        }
+        async fn approve(&mut self, _: Ask<'_>) -> Answer {
+            panic!("omx_stats must not ask");
+        }
+        async fn step_limit(&mut self, _: &str, _: u32, _: &str) -> LimitChoice {
+            LimitChoice::Stop
+        }
+        async fn allow_costlier(&mut self, _: &str, _: &str, _: &str) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn omx_stats_reads_without_asking() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::detect(dir.path());
+        let mask = SecretMask::default();
+        let env = ToolEnv {
+            project: &project,
+            omx_home: dir.path(),
+            autonomy: Autonomy::Supervised,
+            auto_read: false,
+            read_only: false,
+            command_env: &[],
+            command_timeout: 10,
+            mask: &mask,
+            session_id: "s",
+        };
+        let mut store = Store::open_in_memory().unwrap();
+        let mut ui = Quiet(Vec::new());
+        let call = ToolCall {
+            id: "1".into(),
+            name: OMX_STATS.into(),
+            arguments: r#"{"days": 7, "project": true}"#.into(),
+            thought_signatures: vec![],
+        };
+        let out = dispatch(&env, &mut store, &mut ui, &call).await;
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["days"], 7);
+        assert_eq!(v["daily"].as_array().unwrap().len(), 7);
+        assert!(v["note"].as_str().unwrap().contains("dollars"));
+        assert!(matches!(&ui.0[0], Event::Note(n) if n.contains("7 days, this project")));
     }
 
     #[test]

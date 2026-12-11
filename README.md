@@ -122,6 +122,17 @@ With scripted input, or with `background_agents = false` under `[settings]`, eve
 
 Runs are kept in `omx.db` (`--no-save` doesn't keep one). Their calls show in `omx usage` under the role `bench`, and are left out of savings.
 
+**Charts in answers.** Ask in the chat, e.g. "chart my cost per day this week" or "which model costs the most?". The model reads omx's numbers with its `omx_stats` tool, which only reads and never asks, and answers with a chart that omx draws in the terminal. Models also draw one on their own when numbers compare several things or change over time, in the chat and in agent reports. A chart is a fenced block the model writes:
+
+````
+```chart
+{"type": "line", "unit": "$", "labels": ["12-09", "12-10", "12-11"],
+ "series": [{"name": "spent", "values": [0.08, 0.04, 0.06]}, {"name": "all on Complex", "values": [0.7, 0.3, 0.5]}]}
+```
+````
+
+`type` is `bar`, `line`, `stacked` or `sparkline`. A block that isn't valid JSON is shown as written.
+
 `omx report` draws with Unicode and color at a terminal, without color under `NO_COLOR`, and in plain ASCII when piped. `--json` gives the numbers behind it.
 
 ### Configuration
