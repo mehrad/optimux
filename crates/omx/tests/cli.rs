@@ -505,3 +505,109 @@ fn model_commands_never_see_tokens_or_keys() {
         assert!(!sent.contains(leaked), "{leaked} reached the model: {sent}");
     }
 }
+
+/// The config of `write_config` with `acme/coder` as the Conductor.
+fn write_config_with_conductor(home: &Path, base: &str) {
+    write_config(home, base);
+    let path = home.join("config.toml");
+    let config = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace(r#"conductor = "off""#, r#"conductor = "acme/coder""#);
+    std::fs::write(path, config).unwrap();
+}
+
+const SMALL_SUITE: &str = r#"
+name = "small"
+
+[[case]]
+id = "greet"
+expect = "chat"
+prompt = "hi"
+
+[[case]]
+id = "lookup"
+expect = "simple"
+prompt = "list the files"
+
+[[case]]
+id = "refactor"
+expect = "complex"
+prompt = "refactor everything"
+"#;
+
+#[test]
+fn bench_scores_the_conductor_and_report_draws_it() {
+    let e = setup();
+    // one call at a time, so the answers come in the suite's order;
+    // the third is wrong (complex expected)
+    let (base, seen) = fake_server(vec![
+        text_sse(r#"{"complexity": "chat"}"#),
+        text_sse(r#"{"complexity": "simple"}"#),
+        text_sse(r#"{"complexity": "simple"}"#),
+    ]);
+    write_config_with_conductor(&e.home, &base);
+    let suite = e.root.join("small.toml");
+    std::fs::write(&suite, SMALL_SUITE).unwrap();
+    let suite = suite.to_str().unwrap();
+
+    // without --yes and no terminal it won't spend money
+    let refused = e.omx(&["bench", "--suite", suite], "");
+    assert!(!refused.status.success(), "{}", text(&refused));
+    assert!(text(&refused).contains("--yes"), "{}", text(&refused));
+
+    let out = ok(&e.omx(
+        &[
+            "bench",
+            "--suite",
+            suite,
+            "--concurrency",
+            "1",
+            "--yes",
+            "--json",
+        ],
+        "",
+    ));
+    let v: Value = serde_json::from_str(&out).unwrap();
+    let score = &v[0]["score"];
+    assert_eq!(score["correct"], 2, "{out}");
+    assert_eq!(score["under"], 1, "{out}");
+    assert_eq!(v[0]["run"]["conductor"], "acme/coder");
+    assert_eq!(seen.lock().unwrap().len(), 3);
+
+    // the calls show in usage, under "bench"
+    let usage = ok(&e.omx(&["usage"], ""));
+    assert!(usage.contains("bench"), "{usage}");
+
+    let report = ok(&e.omx(&["report"], ""));
+    for want in [
+        "Routing benchmark",
+        "67% right (2/3)",
+        "under-routed 1",
+        "[1]",
+        "refactor",
+        "complex → simple",
+        "Cost",
+    ] {
+        assert!(report.contains(want), "{want}: {report}");
+    }
+    // piped: plain ASCII, no escapes
+    assert!(
+        !report.contains('\x1b') && !report.contains('█'),
+        "{report}"
+    );
+
+    let json = ok(&e.omx(&["report", "--json", "--days", "7"], ""));
+    let r: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(r["days"], 7);
+    assert_eq!(r["bench_runs"].as_array().unwrap().len(), 1);
+    assert_eq!(r["daily"].as_array().unwrap().len(), 7);
+}
+
+#[test]
+fn report_with_nothing_yet() {
+    let e = setup();
+    let out = ok(&e.omx(&["report", "--project"], ""));
+    assert!(out.contains("No requests in this period."), "{out}");
+    assert!(out.contains("No model calls in this period."), "{out}");
+    assert!(out.contains("`omx bench`"), "{out}");
+}

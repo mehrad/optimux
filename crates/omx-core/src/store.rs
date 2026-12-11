@@ -107,6 +107,42 @@ pub const MIGRATIONS: &[&str] = &[
     CREATE INDEX tasks_ts ON tasks (ts);
     CREATE INDEX tasks_session ON tasks (session);
     "#,
+    // 2: routing benchmark runs (`omx bench`)
+    r#"
+    CREATE TABLE bench_runs (
+        id INTEGER PRIMARY KEY,
+        ts REAL NOT NULL,
+        conductor_model TEXT NOT NULL,
+        suite TEXT NOT NULL,
+        suite_hash TEXT NOT NULL,
+        repeat INTEGER NOT NULL DEFAULT 1,
+        cases INTEGER NOT NULL,
+        correct INTEGER NOT NULL,
+        errors INTEGER NOT NULL DEFAULT 0,
+        under INTEGER NOT NULL DEFAULT 0,
+        over INTEGER NOT NULL DEFAULT 0,
+        cost REAL NOT NULL DEFAULT 0,
+        calls_without_cost INTEGER NOT NULL DEFAULT 0,
+        p50_ms INTEGER NOT NULL DEFAULT 0,
+        p95_ms INTEGER NOT NULL DEFAULT 0,
+        omx_version TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX bench_runs_ts ON bench_runs (ts);
+
+    CREATE TABLE bench_results (
+        id INTEGER PRIMARY KEY,
+        run_id INTEGER NOT NULL REFERENCES bench_runs (id) ON DELETE CASCADE,
+        case_id TEXT NOT NULL,
+        expected TEXT NOT NULL,
+        got TEXT,
+        ms INTEGER NOT NULL DEFAULT 0,
+        prompt_tokens INTEGER,
+        completion_tokens INTEGER,
+        cost REAL,
+        error TEXT
+    );
+    CREATE INDEX bench_results_run ON bench_results (run_id);
+    "#,
 ];
 
 /// An open database with the schema up to date.
