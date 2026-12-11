@@ -2,6 +2,13 @@
 # or when auto-release.yml tags a merge, and attaches the binaries to a
 # GitHub Release. install.sh downloads them,
 # so nobody needs Rust to install omx.
+#
+# The Apple Silicon build (omx-aarch64-apple-darwin) isn't built here. After
+# a release, build it on an Apple Silicon Mac from the tag and upload it:
+#   cargo build --release --locked -p omx
+#   tar -C target/release -czf omx-aarch64-apple-darwin.tar.gz omx
+#   shasum -a 256 omx-aarch64-apple-darwin.tar.gz > omx-aarch64-apple-darwin.tar.gz.sha256
+#   gh release upload vX.Y.Z omx-aarch64-apple-darwin.tar.gz* --repo mehrad/optimux
 name: Release
 
 on:
@@ -39,7 +46,10 @@ jobs:
           - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
           - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
           - { os: macos-15-intel, target: x86_64-apple-darwin }
-          - { os: macos-15, target: aarch64-apple-darwin }
+          # aarch64-apple-darwin is built by hand on an Apple Silicon Mac and
+          # uploaded to the release (see the top of this file):
+          # GitHub's macOS arm64 runners often can't be had, and one missing
+          # build stops the whole release.
     steps:
       - uses: actions/checkout@v7
         with:
