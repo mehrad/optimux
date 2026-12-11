@@ -1437,6 +1437,7 @@ dependencies = [
  "libc",
  "omx-core",
  "rpassword",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

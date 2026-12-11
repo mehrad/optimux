@@ -611,3 +611,51 @@ fn report_with_nothing_yet() {
     assert!(out.contains("No model calls in this period."), "{out}");
     assert!(out.contains("`omx bench`"), "{out}");
 }
+
+fn named_tool_call_sse(name: &str, args: Value) -> String {
+    chunk(
+        json!({"role": "assistant", "tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {"name": name, "arguments": args.to_string()}}]}),
+        None,
+    ) + &chunk(json!({}), Some("tool_calls"))
+        + &usage_chunk()
+}
+
+#[test]
+fn the_chat_reads_omx_stats_and_draws_a_chart() {
+    let e = setup();
+    let answer = "Your cost by model:\n```chart\n{\"type\": \"bar\", \"unit\": \"$\", \"labels\": [\"acme/coder\", \"acme/coder-pro\"], \"values\": [0.002, 0.02]}\n```\nMost went to the strong model.";
+    let (base, seen) = fake_server(vec![
+        named_tool_call_sse("omx_stats", json!({"days": 7})),
+        text_sse(answer),
+    ]);
+    write_config(&e.home, &base);
+    let out = ok(&e.omx(&[], "chart my cost by model\n/exit\n"));
+    // no question asked, the numbers read
+    assert!(
+        out.contains("Reading omx's numbers: the last 7 days"),
+        "{out}"
+    );
+    assert!(!out.contains("[y/N]"), "{out}");
+    // the chart is drawn (plain ASCII when piped), its JSON isn't printed
+    assert!(out.contains("Your cost by model:"), "{out}");
+    assert!(out.contains("acme/coder-pro #"), "{out}");
+    assert!(out.contains("$0.02"), "{out}");
+    assert!(!out.contains("\"type\""), "{out}");
+    assert!(out.contains("Most went to the strong model."), "{out}");
+    // the model got the numbers and was told about charts
+    let sent = seen.lock().unwrap();
+    let system = sent[0]["messages"][0]["content"].as_str().unwrap_or("");
+    assert!(system.contains("```chart"), "{system}");
+    let tools: Vec<&str> = sent[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["function"]["name"].as_str())
+        .collect();
+    assert!(tools.contains(&"omx_stats"), "{tools:?}");
+    let result = sent[1]["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
+    assert!(
+        result.contains("daily") && result.contains("dollars"),
+        "{result}"
+    );
+}
