@@ -1425,7 +1425,7 @@ dependencies = [
 
 [[package]]
 name = "omx"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1446,7 +1446,7 @@ dependencies = [
 
 [[package]]
 name = "omx-core"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "async-trait",
  "chrono",
