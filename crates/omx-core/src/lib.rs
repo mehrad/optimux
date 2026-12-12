@@ -21,6 +21,7 @@ pub mod pricing;
 pub mod project;
 pub mod prompt;
 pub mod providers;
+pub mod quality;
 pub mod report;
 pub mod router;
 pub mod security;

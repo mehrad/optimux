@@ -16,6 +16,7 @@ pub struct Opts {
     pub days: u32,
     /// Only the benchmark section.
     pub bench: bool,
+    pub quality: bool,
     pub json: bool,
 }
 
@@ -25,6 +26,7 @@ impl Default for Opts {
             project: false,
             days: 30,
             bench: false,
+            quality: false,
             json: false,
         }
     }
@@ -36,7 +38,12 @@ pub fn run(app: &App, o: &Opts) -> Result<()> {
     let now = omx_core::store::now();
     let r = report::build(&app.store, &config, project, o.days, now)?;
     if o.json {
-        println!("{}", serde_json::to_string_pretty(&r)?);
+        let json = if o.quality {
+            serde_json::json!({ "days": r.days, "quality": r.quality })
+        } else {
+            serde_json::to_value(&r)?
+        };
+        println!("{}", serde_json::to_string_pretty(&json)?);
         return Ok(());
     }
     let pal = Palette::detect();
@@ -50,11 +57,14 @@ pub fn run(app: &App, o: &Opts) -> Result<()> {
         pal.bold(&format!("omx report: the last {} days,", r.days)),
         pal.bold(&scope)
     )];
-    if !o.bench {
+    if !o.bench && !o.quality {
         out.extend(routing_section(&r, width, &pal));
         out.extend(cost_section(&r, width, &pal));
     }
-    out.extend(bench_section(app, &r, width, &pal)?);
+    if !o.quality {
+        out.extend(bench_section(app, &r, width, &pal)?);
+    }
+    out.extend(quality_lines(&r.quality));
     for l in out {
         println!("{}", l.trim_end());
     }
@@ -297,4 +307,38 @@ fn clip(s: &str, n: usize) -> String {
         t.push('…');
         t
     }
+}
+
+pub(crate) fn quality_lines(rows: &[omx_core::quality::Summary]) -> Vec<String> {
+    let mut lines = vec![String::new(), "Observed task quality".into()];
+    if !rows
+        .iter()
+        .any(|row| row.positive + row.negative + row.invited > 0)
+    {
+        lines.push("  No feedback collected in this period.".into());
+        return lines;
+    }
+    for r in rows {
+        let votes = r.positive + r.negative;
+        let sampled = r.sample_positive + r.sample_negative;
+        lines.push(format!(
+            "  {} · {} · {} · {} helpful ({} ratings / {} tasks) · {} invited · {} skipped",
+            r.model,
+            r.use_case,
+            r.role,
+            pct(r.positive, votes),
+            votes,
+            r.tasks,
+            r.invited,
+            r.skipped,
+        ));
+        lines.push(format!(
+            "    Sampled: {} helpful ({} ratings) · {} finished · {} escalated · {} per finish ({}/{} priced) · {}",
+            pct(r.sample_positive, sampled), sampled, r.finished, r.escalated,
+            r.cost_per_finished.map(money).unwrap_or_else(|| "cost unavailable".into()),
+            r.fully_priced, r.tasks,
+            r.avg_latency_ms.map(|ms| format!("{ms:.0} ms avg")).unwrap_or_else(|| "latency unavailable".into()),
+        ));
+    }
+    lines
 }

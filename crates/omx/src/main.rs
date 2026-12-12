@@ -80,6 +80,9 @@ enum Cmd {
     },
     /// Charts of routing, cost and savings, and benchmark runs.
     Report {
+        /// Show only observed task quality.
+        #[arg(long, conflicts_with = "bench")]
+        quality: bool,
         /// Only the project of the current folder.
         #[arg(long)]
         project: bool,
@@ -137,6 +140,7 @@ fn run() -> Result<()> {
             runtime()?.block_on(bench_cmd::run(&mut app, opts))
         }
         Some(Cmd::Report {
+            quality,
             project,
             days,
             bench,
@@ -144,6 +148,7 @@ fn run() -> Result<()> {
         }) => report_cmd::run(
             &app,
             &report_cmd::Opts {
+                quality,
                 project,
                 days,
                 bench,

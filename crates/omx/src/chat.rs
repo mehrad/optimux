@@ -19,7 +19,7 @@ use omx_core::security::SecretMask;
 use omx_core::team::{self, Team};
 use omx_core::tiers::{self, Session};
 use omx_core::tools::{Answer, Ask, Event, LimitChoice, StepLimit, ToolEnv, Ui, bash};
-use omx_core::{memory, usage};
+use omx_core::{memory, quality, usage};
 
 use crate::agents::Hub;
 use crate::app::App;
@@ -137,6 +137,11 @@ pub const COMMANDS: &[Command] = &[
         name: "/usage",
         args: "[project]",
         what: "calls, tokens, cost and savings across all projects",
+    },
+    Command {
+        name: "/rate",
+        args: "[#agent] up|down|skip|clear",
+        what: "record optional local feedback about an answer",
     },
     Command {
         name: "/report",
@@ -362,6 +367,7 @@ pub struct TerminalUi {
     /// Text printed on the current line (so a note starts on a new one).
     mid_line: bool,
     in_reasoning: bool,
+    has_answer: bool,
 }
 
 impl TerminalUi {
@@ -372,6 +378,7 @@ impl TerminalUi {
             palette: crate::plot::Palette::detect(),
             mid_line: false,
             in_reasoning: false,
+            has_answer: false,
         }
     }
 
@@ -496,7 +503,10 @@ impl Ui for TerminalUi {
                 let s = self.style.dim(&format!("· {n}"));
                 self.line(&s);
             }
-            Event::Done => self.newline(),
+            Event::Done => {
+                self.has_answer = true;
+                self.newline();
+            }
         }
     }
 
@@ -807,6 +817,7 @@ struct LiveChat<'a> {
     status: Option<Status>,
     hints: &'a mut Hints,
     hint_env: &'a HintEnv,
+    feedback_lines: Vec<(String, Tint)>,
 }
 
 impl Live for LiveChat<'_> {
@@ -815,7 +826,31 @@ impl Live for LiveChat<'_> {
         if changed {
             self.status = None; // the cost may have moved
         }
-        if self.hub.take_finished() {
+        let finished = self.hub.take_finished();
+        if self.config.settings.feedback {
+            for id in &finished {
+                let Some(report) = self
+                    .hub
+                    .agents
+                    .iter()
+                    .find(|a| a.id == *id)
+                    .and_then(|a| a.report.as_ref())
+                    .filter(|report| !report.text.trim().is_empty())
+                else {
+                    continue;
+                };
+                match quality::offer(&self.app.store, &report.task_id) {
+                    Ok(true) => self
+                        .feedback_lines
+                        .push((rating_hint(Some(*id)), Tint::Dim)),
+                    Ok(false) => {}
+                    Err(e) => self
+                        .feedback_lines
+                        .push((format!("Feedback prompt unavailable. {e}"), Tint::Yellow)),
+                }
+            }
+        }
+        if !finished.is_empty() {
             // a report is in: what to do about it?
             self.hints
                 .ask(self.hint_env, &self.session.history, self.hub.roster(None));
@@ -831,7 +866,9 @@ impl Live for LiveChat<'_> {
         self.hints.current().map(str::to_string)
     }
     fn take_output(&mut self) -> Vec<(String, Tint)> {
-        self.hub.take_output()
+        let mut output = self.hub.take_output();
+        output.append(&mut self.feedback_lines);
+        output
     }
     fn panel(&self, frame: u64) -> Vec<(String, Tint)> {
         self.hub.panel(frame)
@@ -874,6 +911,66 @@ impl Live for LiveChat<'_> {
         }
         self.status.clone().unwrap_or_default()
     }
+}
+
+fn rating_hint(agent: Option<u32>) -> String {
+    let target = agent.map(|id| format!(" #{id}")).unwrap_or_default();
+    format!(
+        "Did this solve your problem?  ↑ /rate{target} up   ↓ /rate{target} down   /rate{target} skip"
+    )
+}
+
+fn offer_rating(app: &App, config: &omx_core::config::Config, style: &Style, id: &str) {
+    if config.settings.feedback {
+        match quality::offer(&app.store, id) {
+            Ok(true) => println!("{}", style.dim(&rating_hint(None))),
+            Ok(false) => {}
+            Err(e) => println!(
+                "{}",
+                style.warn(&format!("Feedback prompt unavailable. {e}"))
+            ),
+        }
+    }
+}
+
+fn record_rating(app: &App, hub: &Hub, last_answer: Option<&str>, arg: &str) -> Result<()> {
+    let mut words = arg.split_whitespace().peekable();
+    let task = if let Some(agent) = words.peek().and_then(|s| s.strip_prefix('#')) {
+        let id = agent.parse::<u32>()?;
+        words.next();
+        hub.agents
+            .iter()
+            .find(|a| a.id == id)
+            .and_then(|a| a.report.as_ref())
+            .filter(|report| !report.text.trim().is_empty())
+            .map(|report| report.task_id.as_str())
+    } else {
+        last_answer
+    };
+    let Some(id) = task else {
+        anyhow::bail!(
+            "Choose a completed chat answer or specify /rate #<agent> up|down|skip|clear."
+        );
+    };
+    let rating = match words.next() {
+        Some("up") => quality::Rating::Up,
+        Some("down") => quality::Rating::Down,
+        Some("skip") => quality::Rating::Skip,
+        Some("clear") => quality::Rating::Clear,
+        _ => anyhow::bail!("Use /rate [#agent] up|down|skip|clear."),
+    };
+    let reason = words.next();
+    if reason.is_some_and(|r| {
+        !matches!(
+            r,
+            "incorrect" | "incomplete" | "misunderstood" | "expensive"
+        )
+    }) || words.next().is_some()
+    {
+        anyhow::bail!("Choose a reason: incorrect, incomplete, misunderstood or expensive.");
+    }
+    quality::rate(&app.store, id, rating, reason)?;
+    Ok(())
 }
 
 /// Print lines the hub made, in the chat's style.
@@ -988,6 +1085,7 @@ pub async fn run(app: &mut App) -> Result<()> {
     hub.set_root(&project.root.display().to_string());
     let db = app.loaded.paths.db();
     let mut hints = Hints::default();
+    let mut last_answer = None;
     loop {
         // the setup of this turn (the models and session can change)
         let hint_env = HintEnv {
@@ -1013,6 +1111,7 @@ pub async fn run(app: &mut App) -> Result<()> {
                 status: None,
                 hints: &mut hints,
                 hint_env: &hint_env,
+                feedback_lines: Vec::new(),
             };
             let got = tokio::task::block_in_place(|| editor::read(&mut state, &mut live));
             match got {
@@ -1271,10 +1370,19 @@ pub async fn run(app: &mut App) -> Result<()> {
                 crate::usage_cmd::run(app, arg == "project")?;
                 continue;
             }
+            "/rate" => {
+                hub.drain();
+                match record_rating(app, &hub, last_answer.as_deref(), arg) {
+                    Ok(()) => println!("{}", style.dim("Feedback saved locally.")),
+                    Err(e) => println!("{}", style.warn(&e.to_string())),
+                }
+                continue;
+            }
             "/report" => {
                 let opts = crate::report_cmd::Opts {
                     project: arg == "project",
                     bench: arg == "bench",
+                    quality: arg == "quality",
                     ..Default::default()
                 };
                 if let Err(e) = crate::report_cmd::run(app, &opts) {
@@ -1296,6 +1404,7 @@ pub async fn run(app: &mut App) -> Result<()> {
             }
             "/new" => {
                 session.reset(tiers::new_id("s"));
+                last_answer = None;
                 hints.clear();
                 println!("{}", style.dim("· New chat started."));
                 continue;
@@ -1466,11 +1575,17 @@ pub async fn run(app: &mut App) -> Result<()> {
             retry_delay: RETRY_DELAY,
         };
         if !(editor_on && config.settings.background_agents) {
-            if let Err(e) = tiers::handle(&ctx, &mut app.store, &mut ui, &mut session, &line).await
-            {
-                println!("{}", style.red(&format!("Error: {e}")));
-            } else if editor_on {
-                hints.ask(&hint_env, &session.history, hub.roster(None));
+            ui.has_answer = false;
+            match tiers::handle(&ctx, &mut app.store, &mut ui, &mut session, &line).await {
+                Ok(Some(id)) if ui.has_answer => {
+                    if editor_on {
+                        offer_rating(app, &config, &style, &id);
+                        hints.ask(&hint_env, &session.history, hub.roster(None));
+                    }
+                    last_answer = Some(id);
+                }
+                Ok(_) => {}
+                Err(e) => println!("{}", style.red(&format!("Error: {e}"))),
             }
             continue;
         }
@@ -1519,11 +1634,15 @@ pub async fn run(app: &mut App) -> Result<()> {
                 // conversation: answered here, knowing what the agents do
                 let mut b = begun;
                 b.work = hub.roster(None);
-                if let Err(e) = tiers::finish(&ctx, &mut app.store, &mut ui, &mut session, b).await
-                {
-                    println!("{}", style.red(&format!("Error: {e}")));
-                } else {
-                    hints.ask(&hint_env, &session.history, hub.roster(None));
+                ui.has_answer = false;
+                match tiers::finish(&ctx, &mut app.store, &mut ui, &mut session, b).await {
+                    Ok(id) if ui.has_answer => {
+                        offer_rating(app, &config, &style, &id);
+                        last_answer = Some(id);
+                        hints.ask(&hint_env, &session.history, hub.roster(None));
+                    }
+                    Ok(_) => {}
+                    Err(e) => println!("{}", style.red(&format!("Error: {e}"))),
                 }
                 continue;
             }

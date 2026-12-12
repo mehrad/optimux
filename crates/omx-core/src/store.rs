@@ -143,6 +143,20 @@ pub const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX bench_results_run ON bench_results (run_id);
     "#,
+    // 3: user feedback and task classification
+    r#"
+    ALTER TABLE tasks ADD COLUMN use_case TEXT NOT NULL DEFAULT 'unknown';
+    ALTER TABLE tasks ADD COLUMN agent_role TEXT NOT NULL DEFAULT 'unknown';
+    CREATE TABLE task_feedback (
+        task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+        trigger TEXT,
+        offered_at REAL,
+        vote INTEGER CHECK (vote IN (-1, 1)),
+        reason TEXT,
+        skipped INTEGER NOT NULL DEFAULT 0 CHECK (skipped IN (0, 1)),
+        updated_at REAL NOT NULL
+    );
+    "#,
 ];
 
 /// An open database with the schema up to date.

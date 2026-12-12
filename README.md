@@ -86,7 +86,8 @@ Commands inside the chat. At a terminal, typing `/` opens a menu of them that na
 | `/new` | Start a new chat |
 | `/cost` | What this chat and this project cost, and what routing saved |
 | `/usage [project]` | Calls, tokens, cost and savings across all projects (or this one), like `omx usage` |
-| `/report [project\|bench]` | The charts of `omx report` for the last 30 days |
+| `/rate [#agent] up\|down\|skip\|clear` | Save optional feedback for a finished answer locally |
+| `/report [project\|bench\|quality]` | The charts of `omx report` for the last 30 days |
 | `/bench [model…]` | Run the routing benchmark on the Conductor (or the models given), like `omx bench --yes` |
 | `/memory` | Show the memory the model is given |
 | `/help`, `/exit` | Show the commands, or leave (Ctrl-D also leaves) |
@@ -105,6 +106,10 @@ When you send a task, the chat names the agent that took it (`Agent #2 (complex,
 - **Next prompt:** after each answer and each agent report, the Simple model reads the end of the chat and the reports and suggests a next message of at most 20 words. It shows in grey in the empty input; Tab or → fills it in for you to edit or send, and typing anything else ignores it. It is one short call per turn, counted as overhead like routing. Turn it off with `suggest = false` under `[settings]`.
 
 With scripted input, or with `background_agents = false` under `[settings]`, every request runs in the chat, one at a time, as before.
+
+#### Answer feedback
+
+OMX can ask whether an answer solved your task. Reply with `/rate up`, `/rate down`, or `/rate skip`. For a background agent, include its number, for example `/rate #2 down incomplete`. Feedback stays in the local database. Use `/report quality` or `omx report --quality --project --json` to see counts by use case and model. The routing benchmark still scores the Conductor against labelled prompts. Set `feedback = false` under `[settings]` to turn off invitations.
 
 #### Measuring routing
 

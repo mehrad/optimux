@@ -110,7 +110,7 @@ pub struct Hub {
     /// The project folder: paths in it are shown relative.
     root: String,
     /// An agent reported since [`Hub::take_finished`] was last called.
-    finished: bool,
+    finished: Vec<AgentId>,
     pub ordinary_approvals: u8,
     pub suggested_auto: bool,
 }
@@ -166,7 +166,7 @@ impl Hub {
             out: Vec::new(),
             asked: 0,
             root: String::new(),
-            finished: false,
+            finished: Vec::new(),
             ordinary_approvals: 0,
             suggested_auto: false,
         }
@@ -364,13 +364,13 @@ impl Hub {
                 let lines = report_lines(a);
                 self.out.extend(lines);
                 self.questions.retain(|q| q.id != id);
-                self.finished = true;
+                self.finished.push(id);
             }
         }
     }
 
     /// Whether an agent reported since the last call.
-    pub fn take_finished(&mut self) -> bool {
+    pub fn take_finished(&mut self) -> Vec<AgentId> {
         std::mem::take(&mut self.finished)
     }
 
@@ -1071,8 +1071,8 @@ mod tests {
         assert!(h.agent_work(3).contains("#1 simple"));
         assert!(!h.agent_work(1).contains("- #1 "));
         // the chat asks for a next-prompt suggestion once per report
-        assert!(h.take_finished());
-        assert!(!h.take_finished());
+        assert_eq!(h.take_finished(), vec![2]);
+        assert!(h.take_finished().is_empty());
     }
 
     #[test]

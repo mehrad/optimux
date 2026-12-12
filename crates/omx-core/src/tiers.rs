@@ -150,10 +150,16 @@ fn outcome_name(o: Outcome) -> &'static str {
     }
 }
 
-fn insert_task(store: &Store, id: &str, session: &str, project: &str) -> crate::Result<()> {
+fn insert_task(
+    store: &Store,
+    id: &str,
+    session: &str,
+    project: &str,
+    message: &str,
+) -> crate::Result<()> {
     store.conn().execute(
-        "INSERT INTO tasks (id, ts, session, project, kind) VALUES (?1, ?2, ?3, ?4, 'chat')",
-        params![id, store::now(), session, project],
+        "INSERT INTO tasks (id, ts, session, project, kind, use_case) VALUES (?1, ?2, ?3, ?4, 'chat', ?5)",
+        params![id, store::now(), session, project, crate::quality::use_case(message)],
     )?;
     Ok(())
 }
@@ -380,7 +386,7 @@ pub fn begin_named(
     model: &str,
 ) -> crate::Result<Begun> {
     let task_id = new_id("t");
-    insert_task(store, &task_id, &session.id, ctx.project_key)?;
+    insert_task(store, &task_id, &session.id, ctx.project_key, message)?;
     let mut b = Begun {
         task_id,
         seat: Seat::Override,
@@ -418,7 +424,7 @@ pub fn begin_tier(
         )));
     }
     let task_id = new_id("t");
-    insert_task(store, &task_id, &session.id, ctx.project_key)?;
+    insert_task(store, &task_id, &session.id, ctx.project_key, message)?;
     Ok(Begun {
         task_id,
         seat: Seat::Tier(tier),
@@ -536,7 +542,7 @@ pub async fn begin(
         }
     }
     let task_id = new_id("t");
-    insert_task(store, &task_id, &session.id, ctx.project_key)?;
+    insert_task(store, &task_id, &session.id, ctx.project_key, message)?;
     let mut b = Begun {
         task_id,
         seat: Seat::Override,
@@ -637,12 +643,20 @@ pub async fn finish(
         &b.tally,
         b.started.elapsed().as_millis() as u64,
     )?;
-    if b.agent {
-        store.conn().execute(
-            "UPDATE tasks SET kind = 'agent' WHERE id = ?1",
-            params![task_id],
-        )?;
-    }
+    store.conn().execute(
+        "UPDATE tasks SET kind = ?2, agent_role = ?3 WHERE id = ?1",
+        params![
+            task_id,
+            if b.agent { "agent" } else { "chat" },
+            if b.review {
+                "reviewer"
+            } else if b.agent {
+                "executor"
+            } else {
+                "chat"
+            }
+        ],
+    )?;
     result.map(|_| task_id)
 }
 
