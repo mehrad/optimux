@@ -31,7 +31,7 @@ pub fn executable() -> Option<PathBuf> {
 }
 
 struct Server {
-    _child: Child,
+    child: Child,
     workdir: tempfile::TempDir,
     input: ChildStdin,
     output: Lines<BufReader<ChildStdout>>,
@@ -83,16 +83,27 @@ impl Server {
         let output =
             BufReader::new(child.stdout.take().context("Codex stdout unavailable")?).lines();
         let mut server = Self {
-            _child: child,
+            child,
             workdir,
             input,
             output,
             next: 1,
             notifications: VecDeque::new(),
         };
-        server.rpc("initialize", json!({"clientInfo":{"name":"omx","title":"OMX","version":env!("CARGO_PKG_VERSION")}})).await?;
-        server.send(json!({"method":"initialized"})).await?;
+        if let Err(error) = server.initialize().await {
+            let _ = server.child.kill().await;
+            return Err(error);
+        }
         Ok(server)
+    }
+
+    async fn initialize(&mut self) -> Result<()> {
+        self.rpc(
+            "initialize",
+            json!({"clientInfo":{"name":"omx","title":"OMX","version":env!("CARGO_PKG_VERSION")}}),
+        )
+        .await?;
+        self.send(json!({"method":"initialized"})).await
     }
 
     async fn send(&mut self, value: Value) -> Result<()> {
@@ -176,6 +187,20 @@ impl Server {
 
 pub async fn models(omx_home: &Path, executable: &Path, login: bool) -> Result<Vec<String>> {
     let mut server = Server::start(executable, &omx_home.join("codex")).await?;
+    let result = list_models(&mut server, login).await;
+    // Reap the child before opening the terminal picker. On macOS a late
+    // SIGCHLD can interrupt dialoguer's read and be interpreted as Ctrl-C.
+    let stopped = server
+        .child
+        .kill()
+        .await
+        .context("Could not stop Codex App Server");
+    let models = result?;
+    stopped?;
+    Ok(models)
+}
+
+async fn list_models(server: &mut Server, login: bool) -> Result<Vec<String>> {
     if !server.signed_in().await? {
         if !login {
             bail!("ChatGPT sign-in required. Open /init models and choose ChatGPT via Codex.");
