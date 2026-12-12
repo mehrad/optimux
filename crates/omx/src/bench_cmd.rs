@@ -57,6 +57,12 @@ pub async fn run(app: &mut App, o: Opts) -> Result<()> {
             "there is no Conductor to measure (routing.conductor is off or unset): give one with --model, e.g. `omx bench --model openai/gpt-5-nano`"
         );
     }
+    if models
+        .iter()
+        .any(|model| omx_core::pricing::is_subscription(model))
+    {
+        bail!("The routing benchmark requires a Conductor API or local model.");
+    }
     let pal = Palette::detect();
     let repeat = o.repeat.max(1);
     let calls = suite.cases.len() * repeat * models.len();

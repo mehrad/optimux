@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::io::IsTerminal;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use console::{Style, style};
 use dialoguer::theme::ColorfulTheme;
 use dialoguer::{Confirm, Input, Password, Select};
@@ -53,6 +53,8 @@ enum Choice {
         id: &'static str,
     },
     Off,
+    Codex,
+    Local,
     Other,
 }
 
@@ -105,6 +107,9 @@ fn block<F: std::future::Future>(f: F) -> F::Output {
 
 /// "$0.05 in · $0.40 out per 1M tokens", or a note when the price isn't known.
 fn price(app: &App, id: &str) -> String {
+    if pricing::is_subscription(id) {
+        return "ChatGPT plan allowance".into();
+    }
     match pricing::prices_for(&app.loaded.config, id).1 {
         Some(p) => format!(
             "${} in · ${} out per 1M tokens",
@@ -142,6 +147,10 @@ fn choices(r: usize) -> Vec<Choice> {
     if r == 0 {
         v.push(Choice::Off);
     }
+    if r == 2 {
+        v.push(Choice::Codex);
+    }
+    v.push(Choice::Local);
     v.push(Choice::Other);
     v
 }
@@ -180,6 +189,14 @@ fn labels(app: &App, list: &[Choice], this_run: &BTreeMap<String, String>) -> Ve
                 "Off {}",
                 dim.apply_to("(no Conductor: every request goes to Simple)")
             ),
+            Choice::Codex => {
+                if crate::codex::executable().is_some() {
+                    "Sign in with ChatGPT via Codex · uses your plan allowance".into()
+                } else {
+                    "Sign in with ChatGPT via Codex · CLI unavailable".into()
+                }
+            }
+            Choice::Local => "Local Ollama · no API key".into(),
             Choice::Other => format!(
                 "Another model {}",
                 dim.apply_to("(type its id, e.g. openrouter/… or ollama/…)")
@@ -199,6 +216,8 @@ fn start_at(
     let by_current = list.iter().position(|c| match c {
         Choice::Model { id, .. } => *id == current,
         Choice::Off => current == "off",
+        Choice::Codex => current.starts_with("codex/"),
+        Choice::Local => current.starts_with("ollama/"),
         Choice::Other => false,
     });
     by_current
@@ -338,6 +357,9 @@ fn other_model(app: &App, this_run: &mut BTreeMap<String, String>) -> Result<Opt
             env_key: pr.env_key.to_string(),
         }));
     }
+    if provider == "codex" {
+        bail!("Choose ChatGPT via Codex from the Complex model menu.");
+    }
     if provider == "ollama" {
         return Ok(Some(Pick {
             id,
@@ -420,6 +442,14 @@ fn pick_role(
             id: "off".into(),
             env_key: String::new(),
         }),
+        Choice::Local => pick_local(current)?,
+        Choice::Codex => match pick_codex(app, current) {
+            Ok(pick) => pick,
+            Err(e) => {
+                println!("  {e}");
+                None
+            }
+        },
         Choice::Other => other_model(app, this_run)?,
         Choice::Model { preset, id } => {
             if signed_in(app, preset.env_key, this_run) {
@@ -445,6 +475,54 @@ fn pick_role(
         ask_price(app, &p.id)?;
     }
     Ok(Some(pick))
+}
+
+fn pick_local(current: &str) -> Result<Option<Pick>> {
+    let choice = ui(Input::<String>::with_theme(&theme())
+        .with_prompt("Installed Ollama model (use the name shown by ollama list)")
+        .with_initial_text(current.strip_prefix("ollama/").unwrap_or_default())
+        .validate_with(|name: &String| -> Result<(), &str> {
+            if name.trim().is_empty() || name.chars().any(char::is_whitespace) {
+                Err("Enter a local model name without spaces")
+            } else {
+                Ok(())
+            }
+        })
+        .interact_text())?;
+    let id = if choice.starts_with("ollama/") {
+        choice
+    } else {
+        format!("ollama/{choice}")
+    };
+    Ok(Some(Pick {
+        id,
+        env_key: String::new(),
+    }))
+}
+
+fn pick_codex(app: &App, current: &str) -> Result<Option<Pick>> {
+    let executable = crate::codex::executable().context(
+        "Codex CLI unavailable. Use an existing Codex installation or choose another provider.",
+    )?;
+    let models = block(crate::codex::models(
+        &app.loaded.paths.home,
+        &executable,
+        true,
+    ))?;
+    let selected = ui(Select::with_theme(&theme())
+        .with_prompt("ChatGPT model (Codex plan allowance)")
+        .items(&models)
+        .default(
+            models
+                .iter()
+                .position(|m| current.strip_prefix("codex/") == Some(m))
+                .unwrap_or(0),
+        )
+        .interact_opt())?;
+    Ok(selected.map(|n| Pick {
+        id: format!("codex/{}", models[n]),
+        env_key: String::new(),
+    }))
 }
 
 /// The role index for "conductor", "simple" or "complex".
@@ -519,6 +597,27 @@ fn pick_by_id(
         bail!("use provider/model, e.g. openai/gpt-5-mini");
     }
     let provider = id.split('/').next().unwrap_or("");
+    if provider == "codex" {
+        if step != 2 {
+            bail!("ChatGPT via Codex is offered for Complex tasks.");
+        }
+        let executable = crate::codex::executable().context("Codex CLI unavailable.")?;
+        let models = block(crate::codex::models(
+            &app.loaded.paths.home,
+            &executable,
+            false,
+        ))?;
+        if !models
+            .iter()
+            .any(|model| id.strip_prefix("codex/") == Some(model))
+        {
+            bail!("That model is unavailable on the signed-in ChatGPT account.");
+        }
+        return Ok(Some(Pick {
+            id: id.into(),
+            env_key: String::new(),
+        }));
+    }
     let known = app.loaded.config.models.get(id).map(|m| m.env_key.clone());
     let preset = PRESETS.iter().find(|p| p.id == provider);
     let env_key = match (known, preset) {
@@ -634,6 +733,15 @@ impl Drop for CtrlC {
 
 /// The whole guided setup. Saves config and keys at the end.
 pub fn run(app: &mut App) -> Result<()> {
+    let previous = app.loaded.clone();
+    let result = run_setup(app);
+    if result.is_err() {
+        app.loaded = previous;
+    }
+    result
+}
+
+fn run_setup(app: &mut App) -> Result<()> {
     let _ctrl_c = CtrlC::catch();
     let teal = Style::new().color256(37).bold();
     let dim = Style::new().dim();
@@ -690,6 +798,14 @@ pub fn run(app: &mut App) -> Result<()> {
     }
 
     let picks = picks.map(|p| p.expect("every role picked"));
+    let summary = picks.each_ref().map(|pick| pick.id.as_str()).join(" / ");
+    if !ui(Confirm::with_theme(&theme())
+        .with_prompt(format!("Save model setup ({summary})?"))
+        .default(true)
+        .interact())?
+    {
+        bail!("Model setup cancelled.");
+    }
     for (k, v) in &this_run {
         app.loaded.secrets.set(k, v)?;
     }
@@ -716,10 +832,11 @@ mod tests {
     #[test]
     fn menus_have_every_provider_and_conductor_can_be_off() {
         let c = choices(0);
-        assert_eq!(c.len(), PRESETS.len() + 2);
+        assert_eq!(c.len(), PRESETS.len() + 3);
         assert!(c.contains(&Choice::Off));
         let s = choices(2);
-        assert_eq!(s.len(), PRESETS.len() + 1);
+        assert_eq!(s.len(), PRESETS.len() + 3);
+        assert!(s.contains(&Choice::Codex) && s.contains(&Choice::Local));
         assert!(!s.contains(&Choice::Off));
         assert_eq!(s.last(), Some(&Choice::Other));
         assert_eq!(dots(0), "●○○");

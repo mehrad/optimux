@@ -11,7 +11,6 @@ use anyhow::Result;
 use async_trait::async_trait;
 use omx_core::agent::Ctx;
 use omx_core::background::AgentEnv;
-use omx_core::llm::genai_provider::GenaiProvider;
 use omx_core::llm::{Message, Provider};
 use omx_core::providers::{Cooldowns, RETRY_DELAY};
 use omx_core::router::Tier;
@@ -52,6 +51,11 @@ pub const COMMANDS: &[Command] = &[
         name: "/router complex",
         args: "[model]",
         what: "change the Complex model",
+    },
+    Command {
+        name: "/init models",
+        args: "",
+        what: "choose ChatGPT via Codex, API key models or local Ollama",
     },
     Command {
         name: "/router setup",
@@ -618,6 +622,12 @@ fn savings_line(
             )
         })
     } else if s.not_measured_calls > 0 {
+        if omx_core::pricing::is_subscription(&config.routing.complex) {
+            return Some(
+                "The Complex model uses ChatGPT plan allowance. API-price savings are unavailable."
+                    .into(),
+            );
+        }
         Some(format!(
             "Savings aren't measured: {} has no known price. Set input_cost_per_mtok and \
              output_cost_per_mtok for it in {}.",
@@ -786,10 +796,13 @@ fn chat_cost(app: &App, project: &str, session: &str, since: f64) -> (f64, bool)
 fn runtime(
     app: &App,
     config: &omx_core::config::Config,
-) -> (Arc<GenaiProvider>, SecretMask, Vec<(String, String)>) {
+) -> (Arc<dyn Provider>, SecretMask, Vec<(String, String)>) {
     let secret_keys = app.loaded.config.secret_env_keys();
     (
-        Arc::new(GenaiProvider::from_loaded(&app.loaded)),
+        Arc::new(crate::codex::ChatProvider {
+            api: omx_core::llm::genai_provider::GenaiProvider::from_loaded(&app.loaded),
+            omx_home: app.loaded.paths.home.clone(),
+        }),
         SecretMask::from_env(&app.loaded.secrets),
         bash::command_env(&config.settings, &secret_keys, std::env::vars()),
     )
@@ -1067,6 +1080,10 @@ pub async fn run(app: &mut App) -> Result<()> {
         println!(
             "\n  {}",
             style.dim("/ for commands · ultrathink sends a message to Complex · Ctrl-D leaves")
+        );
+        println!(
+            "  {}",
+            style.dim("Model setup · /init models · ChatGPT via Codex / API keys / local Ollama")
         );
     } else {
         println!(
@@ -1461,8 +1478,14 @@ pub async fn run(app: &mut App) -> Result<()> {
                 }
                 continue;
             }
-            "/router" | "/conductor" => {
-                let (role, model) = if cmd == "/conductor" {
+            "/init" | "/router" | "/conductor" => {
+                if cmd == "/init" && !matches!(arg, "" | "models") {
+                    println!("{}", style.warn("Use /init models."));
+                    continue;
+                }
+                let (role, model) = if cmd == "/init" {
+                    ("setup", "")
+                } else if cmd == "/conductor" {
                     ("conductor", arg)
                 } else {
                     arg.split_once(char::is_whitespace)
@@ -1483,7 +1506,7 @@ pub async fn run(app: &mut App) -> Result<()> {
                     "setup" => {
                         println!(
                             "{}",
-                            style.warn("/router setup needs a terminal; run `omx init`.")
+                            style.warn("Model setup needs a terminal. Run `omx init`.")
                         );
                         false
                     }
@@ -1518,6 +1541,7 @@ pub async fn run(app: &mut App) -> Result<()> {
                     },
                 };
                 if changed {
+                    hints.clear();
                     let (c, ignored) = app.effective_config()?;
                     config = c;
                     (provider, mask, env) = runtime(app, &config);
@@ -1577,7 +1601,7 @@ pub async fn run(app: &mut App) -> Result<()> {
         hints.clear();
         let sid = session.id.clone();
         let ctx = Ctx {
-            provider: provider.as_ref() as &dyn Provider,
+            provider: provider.as_ref(),
             cooldowns: &cooldowns,
             config: &config,
             tools: ToolEnv {

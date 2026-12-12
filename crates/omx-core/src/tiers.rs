@@ -122,7 +122,13 @@ pub fn fallback_for(
 ) -> Option<(Tier, String)> {
     let other = tier.other();
     let m = model_of(routing, other);
-    if m.is_empty() || m == model || !cooldowns.is_available(m) {
+    if m.is_empty()
+        || m == model
+        || !cooldowns.is_available(m)
+        || (crate::pricing::is_subscription(model)
+            && !crate::pricing::is_subscription(m)
+            && !crate::pricing::is_local(m))
+    {
         return None;
     }
     Some((other, m.to_string()))

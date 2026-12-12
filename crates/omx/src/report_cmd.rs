@@ -203,6 +203,17 @@ fn cost_section(r: &Report, width: usize, pal: &Palette) -> Vec<String> {
         ));
     }
     out.push(line);
+    let subscription: u64 = r
+        .by_model
+        .iter()
+        .filter(|(model, _)| omx_core::pricing::is_subscription(model))
+        .map(|(_, (calls, _))| calls)
+        .sum();
+    if subscription > 0 {
+        out.push(format!(
+            "  {subscription} calls used ChatGPT plan allowance."
+        ));
+    }
     let spark = |values: Vec<f64>| plot::sparkline(&values, pal);
     out.push(format!(
         "  {:<8} {}",

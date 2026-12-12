@@ -50,6 +50,12 @@ At a terminal this starts with omx's fish, drawn in color. With scripted input (
 
 Run `omx init`, or `/router setup` in a chat, at any time to go through the router setup again. Set `OMX_NO_BROWSER=1` to never open a browser (omx doesn't over SSH either).
 
+### ChatGPT via Codex
+
+Open `/init models` in chat, or run `omx init` at a terminal. You can choose **ChatGPT via Codex** for Complex work, with an installed Ollama model for Simple and optionally the Conductor. This uses the ChatGPT subscription allowance of the account you sign in with through Codex. The Codex CLI must already be available. OMX can also find the CLI bundled with ChatGPT on macOS.
+
+The connection keeps a separate Codex profile under your OMX data directory. OMX runs approved tools itself. Codex uses isolated, read-only turns to return an answer or a proposed action. Usage counts are recorded separately from API dollar estimates.
+
 ### Commands
 
 | Command | What it does |
