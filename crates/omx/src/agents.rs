@@ -249,7 +249,9 @@ impl Hub {
                 let mut shown: Vec<(String, Tint)> = Vec::new();
                 match e {
                     Event::Text(t) => a.text.push_str(&t),
-                    Event::Reasoning(_) => {}
+                    Event::Reasoning(_)
+                    | Event::RoutingProgress { .. }
+                    | Event::RoutingFinished => {}
                     Event::ModelStep {
                         number,
                         model,
@@ -517,7 +519,10 @@ impl Hub {
             }
             Question::Costlier { model, why, alt } => {
                 lines.push((format!("{who}: {model}: {why}."), Tint::Yellow));
-                lines.push((format!("Continue on {alt}? It costs more."), Tint::Bold));
+                lines.push((
+                    format!("Continue on {alt}? Additional charges may apply."),
+                    Tint::Bold,
+                ));
                 "y to continue · n to stop".to_string()
             }
         };
@@ -1061,7 +1066,7 @@ mod tests {
         );
         assert_eq!(h.agents[1].status, Status::Running);
         let p = h.prompt().unwrap();
-        assert_eq!(p.lines[1].0, "Continue on b? It costs more.");
+        assert_eq!(p.lines[1].0, "Continue on b? Additional charges may apply.");
         h.answer("y");
         assert_eq!(rx2.try_recv().unwrap(), Reply::Yes(true));
         assert!(h.prompt().is_none());
