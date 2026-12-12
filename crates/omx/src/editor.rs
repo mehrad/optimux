@@ -471,7 +471,18 @@ impl<'a> State<'a> {
             }
             for (text, tint) in &q.lines {
                 for l in text.lines() {
-                    lines.push(p.tint(*tint, &fit(l, max)));
+                    let mut start = 0;
+                    let mut used = 0;
+                    for (index, ch) in l.char_indices() {
+                        let width = ch.width().unwrap_or(0);
+                        if used + width > max {
+                            lines.push(p.tint(*tint, &l[start..index]));
+                            start = index;
+                            used = 0;
+                        }
+                        used += width;
+                    }
+                    lines.push(p.tint(*tint, &l[start..]));
                 }
             }
         }
@@ -760,7 +771,11 @@ pub fn read(state: &mut State, live: &mut dyn Live) -> std::io::Result<Input> {
             Some(_) if state.answering.is_none() => {}
             _ => state.end_answer(),
         }
-        state.hint = live.suggestion();
+        state.hint = if prompt.is_none() {
+            live.suggestion()
+        } else {
+            None
+        };
         *view = View {
             status: live.status(),
             panel: live.panel(ticks),

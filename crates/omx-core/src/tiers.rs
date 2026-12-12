@@ -795,11 +795,19 @@ async fn run_request(
                 _ => None,
             };
             let alt_model = alt.map(|a| a.1).unwrap_or_default();
-            match ui.step_limit(&model, steps, &alt_model).await {
+            let limit = crate::tools::StepLimit {
+                model: model.clone(),
+                allocation: steps.max(1),
+                total_steps: tally.steps,
+                cost: tally.cost,
+                unpriced: tally.calls_without_cost > 0,
+                alternative: (!alt_model.is_empty()).then(|| alt_model.clone()),
+            };
+            match ui.step_limit(limit).await {
                 LimitChoice::More(n) => {
                     steps = n.max(1);
                     ui.event(Event::Note(format!(
-                        "{model} goes on for {steps} more steps."
+                        "{model} can make up to {steps} more model calls."
                     )));
                     result =
                         agent::run_turn(ctx, store, ui, &model, role, &mut messages, steps, tally)
@@ -864,7 +872,7 @@ async fn run_request(
                 ui.event(Event::Note(format!("{reason}. {hint}")));
             } else if reason.starts_with("step limit") {
                 ui.event(Event::Note(format!(
-                    "{model} used all {steps} steps for this request."
+                    "{model} reached its limit of {steps} model calls for this request."
                 )));
             }
             break 'request;
@@ -907,7 +915,7 @@ async fn run_request(
         session.last_turn_ok = matches!(result, Ok(Outcome::Ok));
         match result {
             Ok(Outcome::LoopLimit) => ui.event(Event::Note(format!(
-                "{model} used all {steps} steps for this request."
+                "{model} reached its limit of {steps} model calls for this request."
             ))),
             Err(f) => ui.event(Event::Note(format!(
                 "{reason}. Fallback {model} also failed: {}",

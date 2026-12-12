@@ -50,7 +50,7 @@ impl Ui for TestUi {
             Answer::Reject(String::new())
         }
     }
-    async fn step_limit(&mut self, _model: &str, _steps: u32, _alt: &str) -> LimitChoice {
+    async fn step_limit(&mut self, _: omx_core::tools::StepLimit) -> LimitChoice {
         self.limit_choice.unwrap_or(LimitChoice::Stop)
     }
     async fn allow_costlier(&mut self, model: &str, why: &str, alt: &str) -> bool {

@@ -18,7 +18,7 @@ use omx_core::router::Tier;
 use omx_core::security::SecretMask;
 use omx_core::team::{self, Team};
 use omx_core::tiers::{self, Session};
-use omx_core::tools::{Answer, Ask, Event, LimitChoice, ToolEnv, Ui, bash};
+use omx_core::tools::{Answer, Ask, Event, LimitChoice, StepLimit, ToolEnv, Ui, bash};
 use omx_core::{memory, usage};
 
 use crate::agents::Hub;
@@ -449,7 +449,7 @@ impl Ui for TerminalUi {
                 self.mid_line = !t.ends_with('\n');
                 let _ = std::io::stdout().flush();
             }
-            Event::ToolStarted(_) => {}
+            Event::ToolStarted(_) | Event::ModelStep(_) => {}
             Event::Command(c) => {
                 let s = self.style.bold(&format!("$ {c}"));
                 self.line(&s);
@@ -550,24 +550,21 @@ impl Ui for TerminalUi {
         }
     }
 
-    async fn step_limit(&mut self, model: &str, steps: u32, alt: &str) -> LimitChoice {
-        let options = if alt.is_empty() {
-            "[m]ore / [s]top"
-        } else {
-            "[m]ore / [e]scalate / [s]top"
-        };
-        let a = self.ask(&format!(
-            "{model} used all {steps} steps. {}{options}? ",
-            if alt.is_empty() {
-                String::new()
-            } else {
-                format!("Escalate to {alt}? ")
+    async fn step_limit(&mut self, limit: StepLimit) -> LimitChoice {
+        for line in step_limit_lines(&limit) {
+            self.line(&line);
+        }
+        loop {
+            let a = self.ask("Choose an action > ");
+            match a.as_deref().map(str::to_lowercase).as_deref() {
+                Some("m" | "more") => return LimitChoice::More(limit.allocation),
+                Some("e" | "escalate") if limit.alternative.is_some() => {
+                    return LimitChoice::Escalate;
+                }
+                Some("e" | "escalate") => self.line("No alternative model is available."),
+                Some("" | "s" | "stop") | None => return LimitChoice::Stop,
+                _ => self.line("Enter one of the listed choices."),
             }
-        ));
-        match a.as_deref().map(str::to_lowercase).as_deref() {
-            Some("m" | "more") => LimitChoice::More(steps),
-            Some("e" | "escalate") if !alt.is_empty() => LimitChoice::Escalate,
-            _ => LimitChoice::Stop,
         }
     }
 
@@ -620,10 +617,37 @@ fn short_model(id: &str) -> &str {
     id.split_once('/').map(|(_, m)| m).unwrap_or(id)
 }
 
+pub(crate) fn step_limit_lines(limit: &StepLimit) -> Vec<String> {
+    let mut lines = vec![
+        format!(
+            "{} paused after {} of {} model calls ({} total). Cost so far ${:.4}{}.",
+            limit.model,
+            limit.allocation,
+            limit.allocation,
+            limit.total_steps,
+            limit.cost,
+            if limit.unpriced {
+                " plus unpriced usage"
+            } else {
+                ""
+            },
+        ),
+        format!(
+            "m  Keep this model for up to {} more calls.",
+            limit.allocation
+        ),
+    ];
+    if let Some(alt) = &limit.alternative {
+        lines.push(format!("e  Switch to {alt}. Additional charges may apply."));
+    }
+    lines.push("s  Stop this task and keep existing edits (default).".into());
+    lines
+}
+
 fn mode_what(a: omx_core::config::Autonomy) -> &'static str {
     use omx_core::config::Autonomy::*;
     match a {
-        Supervised => "every command and file change asks first",
+        Supervised => "commands and file changes generally ask first",
         Checkpointed => "ordinary commands and edits go ahead; git history and rewrites ask",
         Autonomous => "only the hard limits ask",
     }
@@ -646,8 +670,41 @@ fn status_bar(
         Autonomy::Autonomous => Tint::Red,
     };
     // the last number: which goes first when the terminal is narrow
-    let mut s: Status = vec![(format!("● {}", autonomy.as_str()), mode_tint, 0)];
     let r = &config.routing;
+    let routing = if session.model_override.is_some() || session.pinned {
+        "PINNED"
+    } else if r.conductor_off() {
+        "CONDUCTOR OFF"
+    } else {
+        "AUTO"
+    };
+    let mut s: Status = vec![
+        (
+            format!(
+                "Actions {}",
+                if autonomy == Autonomy::Autonomous {
+                    "AUTO".into()
+                } else {
+                    autonomy.as_str().to_uppercase()
+                }
+            ),
+            mode_tint,
+            0,
+        ),
+        (format!("Routing {routing}"), Tint::Plain, 0),
+        (
+            format!(
+                "Escalation {}",
+                if config.settings.confirm_auto_escalate {
+                    "ASK"
+                } else {
+                    "AUTO ON LIMIT"
+                }
+            ),
+            Tint::Plain,
+            0,
+        ),
+    ];
     let model_of = |t: Tier| match t {
         Tier::Simple => r.simple.as_str(),
         Tier::Complex => r.complex.as_str(),
@@ -766,6 +823,11 @@ impl Live for LiveChat<'_> {
         self.hints.poll() || changed
     }
     fn suggestion(&self) -> Option<String> {
+        if self.config.settings.autonomy == omx_core::config::Autonomy::Autonomous
+            && self.hints.current() == Some("/mode auto")
+        {
+            return None;
+        }
         self.hints.current().map(str::to_string)
     }
     fn take_output(&mut self) -> Vec<(String, Tint)> {
@@ -781,7 +843,18 @@ impl Live for LiveChat<'_> {
         self.hub.is_answer(text)
     }
     fn answer(&mut self, text: &str) {
-        self.hub.answer(text)
+        self.hub.answer(text);
+        if self.config.settings.suggest
+            && self.config.settings.autonomy != omx_core::config::Autonomy::Autonomous
+            && self.hub.ordinary_approvals >= 2
+            && !self.hub.suggested_auto
+        {
+            self.hub.suggested_auto = true;
+            self.hints.offer_mode_auto();
+        }
+        if self.hub.ordinary_approvals == 0 {
+            self.hints.dismiss_mode_auto();
+        }
     }
     fn status(&mut self) -> Status {
         if self.status.is_none() {
@@ -1238,7 +1311,15 @@ pub async fn run(app: &mut App) -> Result<()> {
                     ),
                     "auto" => {
                         session.model_override = None;
-                        println!("{}", style.dim("· Routing each message again."));
+                        session.pinned = false;
+                        session.tier = None;
+                        session.last_turn_ok = true;
+                        let note = if config.routing.conductor_off() {
+                            "· Model pin cleared. The Conductor is off."
+                        } else {
+                            "· Automatic model routing restored."
+                        };
+                        println!("{}", style.dim(note));
                     }
                     id => {
                         session.model_override = Some(id.to_string());

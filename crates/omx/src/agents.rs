@@ -111,6 +111,8 @@ pub struct Hub {
     root: String,
     /// An agent reported since [`Hub::take_finished`] was last called.
     finished: bool,
+    pub ordinary_approvals: u8,
+    pub suggested_auto: bool,
 }
 
 /// Lines of an agent's thinking-out-loud (its plan) shown as it works.
@@ -165,6 +167,8 @@ impl Hub {
             asked: 0,
             root: String::new(),
             finished: false,
+            ordinary_approvals: 0,
+            suggested_auto: false,
         }
     }
 
@@ -240,6 +244,7 @@ impl Hub {
                 match e {
                     Event::Text(t) => a.text.push_str(&t),
                     Event::Reasoning(_) => {}
+                    Event::ModelStep(n) => a.steps = n,
                     Event::ToolStarted(_) => {
                         let said = a.flush_text();
                         let lines: Vec<&str> =
@@ -254,7 +259,6 @@ impl Hub {
                                 Tint::Dim,
                             ));
                         }
-                        a.steps += 1;
                     }
                     Event::Command(c) => {
                         a.flush_text();
@@ -388,7 +392,7 @@ impl Hub {
             if !a.doing.is_empty() {
                 row.push_str(&format!(" · {}", short(&a.doing, 40)));
             }
-            row.push_str(&format!(" · {}", took(a.elapsed())));
+            row.push_str(&format!(" · {} calls · {}", a.steps, took(a.elapsed())));
             let spin = SPINNER[(frame as usize + a.id as usize) % SPINNER.len()];
             rows.push((format!("{spin} {row}"), tier_tint(&a.tier)));
         }
@@ -458,16 +462,17 @@ impl Hub {
                 lines.push((why.clone(), Tint::Dim));
                 approve_hint
             }
-            Question::StepLimit { model, steps, alt } => {
-                lines.push((
-                    format!("{who}: {model} used all {steps} steps."),
-                    Tint::Bold,
-                ));
-                if alt.is_empty() {
-                    "m for more steps · s to stop".to_string()
-                } else {
-                    format!("m for more steps · e to move to {alt} · s to stop")
+            Question::StepLimit(limit) => {
+                lines.push((format!("{who} paused · {}", short(&a.task, 70)), Tint::Bold));
+                if !a.doing.is_empty() {
+                    lines.push((format!("Last action · {}", short(&a.doing, 70)), Tint::Dim));
                 }
+                lines.extend(
+                    crate::chat::step_limit_lines(limit)
+                        .into_iter()
+                        .map(|line| (line, Tint::Plain)),
+                );
+                "Choose an action".to_string()
             }
             Question::Costlier { model, why, alt } => {
                 lines.push((format!("{who}: {model}: {why}."), Tint::Yellow));
@@ -496,7 +501,7 @@ impl Hub {
                     || (matches!(lower.as_str(), "a" | "all") && ordinary(&p.question))
                     || refusal(&lower).is_some()
             }
-            Question::StepLimit { .. } => {
+            Question::StepLimit(_) => {
                 matches!(
                     lower.as_str(),
                     "" | "m" | "more" | "e" | "escalate" | "s" | "stop"
@@ -508,11 +513,17 @@ impl Hub {
 
     /// Answer the first question with what the user typed.
     pub fn answer(&mut self, text: &str) {
+        let t = text.trim();
+        let lower = t.to_lowercase();
+        if matches!(lower.as_str(), "e" | "escalate")
+            && self.questions.front().is_some_and(|p| matches!(&p.question, Question::StepLimit(limit) if limit.alternative.is_none()))
+        {
+            self.out.push(("No alternative model is available. Choose m to continue or s to stop.".into(), Tint::Yellow));
+            return;
+        }
         let Some(p) = self.questions.pop_front() else {
             return;
         };
-        let t = text.trim();
-        let lower = t.to_lowercase();
         let mut auto = false;
         let (reply, said) = match &p.question {
             Question::Approve(ask) => {
@@ -542,14 +553,17 @@ impl Hub {
                     },
                 }
             }
-            Question::StepLimit { steps, alt, .. } => match lower.as_str() {
+            Question::StepLimit(limit) => match lower.as_str() {
                 "m" | "more" => (
-                    Reply::Limit(LimitChoice::More(*steps)),
-                    format!("{steps} more steps"),
+                    Reply::Limit(LimitChoice::More(limit.allocation)),
+                    format!("can make up to {} more model calls", limit.allocation),
                 ),
-                "e" | "escalate" if !alt.is_empty() => (
+                "e" | "escalate" => (
                     Reply::Limit(LimitChoice::Escalate),
-                    format!("moved to {alt}"),
+                    format!(
+                        "switching to {}",
+                        limit.alternative.as_deref().unwrap_or_default()
+                    ),
                 ),
                 _ => (
                     Reply::Limit(LimitChoice::Stop),
@@ -561,6 +575,15 @@ impl Hub {
                 _ => (Reply::Yes(false), format!("not moved to {alt}")),
             },
         };
+        if matches!(reply, Reply::Answer(Answer::Reject(_))) {
+            self.ordinary_approvals = 0;
+        } else if ordinary(&p.question) {
+            self.ordinary_approvals = if auto {
+                2
+            } else {
+                self.ordinary_approvals.saturating_add(1)
+            };
+        }
         let _ = p.reply.send(reply);
         let id = p.id;
         // a plain "y" shows as the step itself; the rest is said here
@@ -911,7 +934,7 @@ mod tests {
         assert!(
             panel[0]
                 .0
-                .starts_with("◓ #1 simple · task 1 · Run cargo test · 0s"),
+                .starts_with("◓ #1 simple · task 1 · Run cargo test · 0 calls · 0s"),
             "{panel:?}"
         );
         let log = h.detail(1).unwrap();
@@ -1113,6 +1136,45 @@ mod tests {
     }
 
     #[test]
+    fn a_paused_agent_keeps_its_budget_question_open_if_no_alternative_exists() {
+        let mut hub = hub_with(1);
+        let (tx, mut rx) = oneshot::channel();
+        send(
+            &mut hub,
+            AgentMsg::Ask(
+                1,
+                Question::StepLimit(omx_core::tools::StepLimit {
+                    model: "test-model".into(),
+                    allocation: 3,
+                    total_steps: 6,
+                    cost: 0.014,
+                    ..Default::default()
+                }),
+                tx,
+            ),
+        );
+        let prompt = hub.prompt().unwrap();
+        assert!(
+            prompt
+                .lines
+                .iter()
+                .any(|(line, _)| line.contains("3 of 3 model calls (6 total)"))
+        );
+        assert!(
+            prompt
+                .lines
+                .iter()
+                .any(|(line, _)| line.contains("$0.0140"))
+        );
+        assert!(!prompt.lines.iter().any(|(line, _)| line.starts_with("e ")));
+        hub.answer("e");
+        assert_eq!(hub.prompt().unwrap().key, prompt.key);
+        assert!(rx.try_recv().is_err());
+        hub.answer("m");
+        assert_eq!(rx.try_recv().unwrap(), Reply::Limit(LimitChoice::More(3)));
+    }
+
+    #[test]
     fn stopping_drops_its_questions_and_later_messages() {
         let mut h = hub_with(1);
         let (tx, mut rx) = oneshot::channel();
@@ -1120,11 +1182,12 @@ mod tests {
             &mut h,
             AgentMsg::Ask(
                 1,
-                Question::StepLimit {
+                Question::StepLimit(omx_core::tools::StepLimit {
                     model: "m".into(),
-                    steps: 8,
-                    alt: String::new(),
-                },
+                    allocation: 8,
+                    total_steps: 8,
+                    ..Default::default()
+                }),
                 tx,
             ),
         );

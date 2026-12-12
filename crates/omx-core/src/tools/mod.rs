@@ -152,6 +152,8 @@ pub enum Event {
     Reasoning(String),
     /// The model started a tool call (name only; arguments are still streaming).
     ToolStarted(String),
+    /// Executor model-call iteration, cumulative across the task.
+    ModelStep(u32),
     /// A command is about to run (after approval, or allowed by the level).
     Command(String),
     CommandDone(ExecResult),
@@ -178,14 +180,24 @@ pub enum LimitChoice {
     Stop,
 }
 
+/// One paused executor with its current allocation and recorded usage.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StepLimit {
+    pub model: String,
+    pub allocation: u32,
+    pub total_steps: u32,
+    pub cost: f64,
+    pub unpriced: bool,
+    pub alternative: Option<String>,
+}
+
 /// The chat UI behind a turn: shows events, answers approvals and the
 /// escalation questions.
 #[async_trait]
 pub trait Ui: Send {
     fn event(&mut self, e: Event);
     async fn approve(&mut self, ask: Ask<'_>) -> Answer;
-    /// `model` used all `steps`; `alt` is the Complex model it could move to ("" = none).
-    async fn step_limit(&mut self, model: &str, steps: u32, alt: &str) -> LimitChoice;
+    async fn step_limit(&mut self, limit: StepLimit) -> LimitChoice;
     /// Move the request from `model` to the costlier `alt`? `why` says what went wrong.
     async fn allow_costlier(&mut self, model: &str, why: &str, alt: &str) -> bool;
 }
@@ -525,7 +537,7 @@ mod tests {
         async fn approve(&mut self, _: Ask<'_>) -> Answer {
             panic!("omx_stats must not ask");
         }
-        async fn step_limit(&mut self, _: &str, _: u32, _: &str) -> LimitChoice {
+        async fn step_limit(&mut self, _: StepLimit) -> LimitChoice {
             LimitChoice::Stop
         }
         async fn allow_costlier(&mut self, _: &str, _: &str, _: &str) -> bool {

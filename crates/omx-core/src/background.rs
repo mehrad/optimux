@@ -71,12 +71,7 @@ impl From<Ask<'_>> for OwnedAsk {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Question {
     Approve(OwnedAsk),
-    /// `model` used all `steps`; `alt` is the model it could move to ("" = none).
-    StepLimit {
-        model: String,
-        steps: u32,
-        alt: String,
-    },
+    StepLimit(crate::tools::StepLimit),
     /// Move from `model` to the costlier `alt`?
     Costlier {
         model: String,
@@ -199,13 +194,8 @@ impl Ui for ChannelUi {
         }
     }
 
-    async fn step_limit(&mut self, model: &str, steps: u32, alt: &str) -> LimitChoice {
-        let q = Question::StepLimit {
-            model: model.into(),
-            steps,
-            alt: alt.into(),
-        };
-        match self.ask(q).await {
+    async fn step_limit(&mut self, limit: crate::tools::StepLimit) -> LimitChoice {
+        match self.ask(Question::StepLimit(limit)).await {
             Some(Reply::Limit(c)) => c,
             _ => LimitChoice::Stop,
         }
