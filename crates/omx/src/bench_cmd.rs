@@ -57,6 +57,12 @@ pub async fn run(app: &mut App, o: Opts) -> Result<()> {
             "there is no Conductor to measure (routing.conductor is off or unset): give one with --model, e.g. `omx bench --model openai/gpt-5-nano`"
         );
     }
+    if models
+        .iter()
+        .any(|model| omx_core::pricing::is_subscription(model))
+    {
+        bail!("The routing benchmark requires a Conductor API or local model.");
+    }
     let pal = Palette::detect();
     let repeat = o.repeat.max(1);
     let calls = suite.cases.len() * repeat * models.len();
@@ -151,6 +157,9 @@ pub async fn run(app: &mut App, o: Opts) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());
     }
+    let day = 86_400.0;
+    let quality =
+        omx_core::quality::summarize(&app.store, None, omx_core::store::now() - 30.0 * day)?;
     let width = plot::term_width();
     for (run, score) in &done {
         println!();
@@ -193,6 +202,10 @@ pub async fn run(app: &mut App, o: Opts) -> Result<()> {
             pal.dim("Saved. `omx report --bench` shows the runs over time.")
         );
     }
+    for line in crate::report_cmd::quality_lines(&quality) {
+        println!("{line}");
+    }
+
     Ok(())
 }
 

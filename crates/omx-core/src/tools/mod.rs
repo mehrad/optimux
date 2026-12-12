@@ -28,12 +28,14 @@ pub const WRITE_FILE: &str = "write_file";
 pub const EDIT_FILE: &str = "edit_file";
 pub const UPDATE_MEMORY: &str = "update_memory";
 pub const OMX_STATS: &str = "omx_stats";
-pub const KNOWN_TOOLS: [&str; 5] = [
+pub const OPEN_SPEC: &str = "openspec_workflow";
+pub const KNOWN_TOOLS: [&str; 6] = [
     EXECUTE_BASH,
     WRITE_FILE,
     EDIT_FILE,
     UPDATE_MEMORY,
     OMX_STATS,
+    OPEN_SPEC,
 ];
 
 /// The tool definitions sent to the executor models.
@@ -118,6 +120,19 @@ pub fn specs() -> Vec<ToolSpec> {
                 },
             }),
         },
+        ToolSpec {
+            name: OPEN_SPEC.into(),
+            description: "Announce an OpenSpec action and read live project workflow instructions. Always use it before proposing, planning, applying, verifying or archiving an OpenSpec change.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["new", "plan", "apply", "verify", "archive"]},
+                    "change": {"type": "string", "description": "OpenSpec change ID, omit if uniquely implied."},
+                    "artifact": {"type": "string", "description": "Optional artifact ID for plan instructions."}
+                },
+                "required": ["action"]
+            }),
+        },
     ]
 }
 
@@ -152,6 +167,13 @@ pub enum Event {
     Reasoning(String),
     /// The model started a tool call (name only; arguments are still streaming).
     ToolStarted(String),
+    /// Executor model-call iteration, cumulative across the task.
+    ModelStep {
+        number: u32,
+        model: String,
+        cost: f64,
+        unpriced: bool,
+    },
     /// A command is about to run (after approval, or allowed by the level).
     Command(String),
     CommandDone(ExecResult),
@@ -165,6 +187,7 @@ pub enum Event {
     MemorySaved(Scope),
     /// A line from omx itself (routing, escalation, warnings).
     Note(String),
+    Announcement(String),
     /// The turn's answer is complete (one per model call that ended in text).
     Done,
 }
@@ -178,14 +201,24 @@ pub enum LimitChoice {
     Stop,
 }
 
+/// One paused executor with its current allocation and recorded usage.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StepLimit {
+    pub model: String,
+    pub allocation: u32,
+    pub total_steps: u32,
+    pub cost: f64,
+    pub unpriced: bool,
+    pub alternative: Option<String>,
+}
+
 /// The chat UI behind a turn: shows events, answers approvals and the
 /// escalation questions.
 #[async_trait]
 pub trait Ui: Send {
     fn event(&mut self, e: Event);
     async fn approve(&mut self, ask: Ask<'_>) -> Answer;
-    /// `model` used all `steps`; `alt` is the Complex model it could move to ("" = none).
-    async fn step_limit(&mut self, model: &str, steps: u32, alt: &str) -> LimitChoice;
+    async fn step_limit(&mut self, limit: StepLimit) -> LimitChoice;
     /// Move the request from `model` to the costlier `alt`? `why` says what went wrong.
     async fn allow_costlier(&mut self, model: &str, why: &str, alt: &str) -> bool;
 }
@@ -280,6 +313,16 @@ pub async fn dispatch(
             }
         }
         OMX_STATS => omx_stats(env, store, ui, &args),
+        OPEN_SPEC => {
+            crate::spec::inspect(
+                env,
+                ui,
+                arg(&args, "action").unwrap_or(""),
+                arg(&args, "change").unwrap_or(""),
+                arg(&args, "artifact"),
+            )
+            .await
+        }
         UPDATE_MEMORY => save_memory(
             env,
             store,
@@ -525,7 +568,7 @@ mod tests {
         async fn approve(&mut self, _: Ask<'_>) -> Answer {
             panic!("omx_stats must not ask");
         }
-        async fn step_limit(&mut self, _: &str, _: u32, _: &str) -> LimitChoice {
+        async fn step_limit(&mut self, _: StepLimit) -> LimitChoice {
             LimitChoice::Stop
         }
         async fn allow_costlier(&mut self, _: &str, _: &str, _: &str) -> bool {

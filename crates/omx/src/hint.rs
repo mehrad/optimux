@@ -29,12 +29,16 @@ pub struct HintEnv {
 pub struct Hints {
     pending: Option<oneshot::Receiver<Option<String>>>,
     current: Option<String>,
+    mode_auto: bool,
 }
 
 impl Hints {
     /// Ask for a new suggestion; the one shown goes away until it comes.
     /// Nothing is asked when settings.suggest is off.
     pub fn ask(&mut self, env: &HintEnv, history: &[Message], agents: String) {
+        if self.mode_auto {
+            return;
+        }
         self.current = None;
         if !env.config.settings.suggest || env.config.routing.simple.is_empty() {
             self.pending = None;
@@ -97,6 +101,18 @@ impl Hints {
         }
     }
 
+    pub fn offer_mode_auto(&mut self) {
+        self.clear();
+        self.mode_auto = true;
+        self.current = Some("/mode auto".into());
+    }
+
+    pub fn dismiss_mode_auto(&mut self) {
+        if self.mode_auto {
+            self.clear();
+        }
+    }
+
     /// The suggestion to show, if any.
     pub fn current(&self) -> Option<&str> {
         self.current.as_deref()
@@ -104,6 +120,7 @@ impl Hints {
 
     /// Drop the suggestion and any answer on its way (a message was sent).
     pub fn clear(&mut self) {
+        self.mode_auto = false;
         self.current = None;
         self.pending = None;
     }

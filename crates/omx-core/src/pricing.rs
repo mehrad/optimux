@@ -98,8 +98,15 @@ pub fn is_local(model: &str) -> bool {
     model.starts_with("ollama/") || model.starts_with("ollama_chat/")
 }
 
+pub fn is_subscription(model: &str) -> bool {
+    model.starts_with("codex/")
+}
+
 /// The prices that apply to `model`, and where they come from.
 pub fn prices_for(config: &Config, model: &str) -> (PriceSource, Option<Prices>) {
+    if is_subscription(model) {
+        return (PriceSource::Unknown, None);
+    }
     let own = config.models.get(model);
     if let Some(m) = own
         && let (Some(i), Some(o)) = (m.input_cost_per_mtok, m.output_cost_per_mtok)
@@ -164,6 +171,9 @@ pub fn cost_at(prices: &Prices, u: &Usage) -> f64 {
 
 /// USD cost of one call, or None when no price is known for the model.
 pub fn cost_for(config: &Config, model: &str, u: &Usage) -> Option<f64> {
+    if is_subscription(model) {
+        return None;
+    }
     match prices_for(config, model) {
         (_, Some(p)) => Some(cost_at(&p, u)),
         (_, None) if u.prompt_tokens + u.completion_tokens == 0 => Some(0.0),

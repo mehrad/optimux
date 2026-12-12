@@ -61,7 +61,8 @@ pub struct Entry {
 /// What `usage` would have cost on `ref_model` for this role; None when it
 /// can't be known.
 pub fn reference_cost(config: &Config, role: &str, usage: &Usage, ref_model: &str) -> Option<f64> {
-    if REF_SKIP_ROLES.contains(&role) || ref_model.is_empty() {
+    if REF_SKIP_ROLES.contains(&role) || ref_model.is_empty() || pricing::is_subscription(ref_model)
+    {
         return None;
     }
     if REF_ZERO_ROLES.contains(&role) {

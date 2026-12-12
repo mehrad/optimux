@@ -50,6 +50,12 @@ At a terminal this starts with omx's fish, drawn in color. With scripted input (
 
 Run `omx init`, or `/router setup` in a chat, at any time to go through the router setup again. Set `OMX_NO_BROWSER=1` to never open a browser (omx doesn't over SSH either).
 
+### ChatGPT via Codex
+
+Open `/init models` in chat, or run `omx init` at a terminal. You can choose **ChatGPT via Codex** for Complex work, with an installed Ollama model for Simple and optionally the Conductor. This uses the ChatGPT subscription allowance of the account you sign in with through Codex. The Codex CLI must already be available. OMX can also find the CLI bundled with ChatGPT on macOS.
+
+The connection keeps a separate Codex profile under your OMX data directory. OMX runs approved tools itself. Codex uses isolated, read-only turns to return an answer or a proposed action. Usage counts are recorded separately from API dollar estimates.
+
 ### Commands
 
 | Command | What it does |
@@ -86,7 +92,8 @@ Commands inside the chat. At a terminal, typing `/` opens a menu of them that na
 | `/new` | Start a new chat |
 | `/cost` | What this chat and this project cost, and what routing saved |
 | `/usage [project]` | Calls, tokens, cost and savings across all projects (or this one), like `omx usage` |
-| `/report [project\|bench]` | The charts of `omx report` for the last 30 days |
+| `/rate [#agent] up\|down\|skip\|clear` | Save optional feedback for a finished answer locally |
+| `/report [project\|bench\|quality]` | The charts of `omx report` for the last 30 days |
 | `/bench [model…]` | Run the routing benchmark on the Conductor (or the models given), like `omx bench --yes` |
 | `/memory` | Show the memory the model is given |
 | `/help`, `/exit` | Show the commands, or leave (Ctrl-D also leaves) |
@@ -98,11 +105,24 @@ When you send a task, the chat names the agent that took it (`Agent #2 (complex,
 - **Panel:** the agents at work show above the input, one line each, with the last command or file they touched and how long they have run.
 - **Steps:** each agent's plan and steps print as they happen, one short line each: `#1 ● Read README.md · 100 lines`, `#1 ● Find *.gd in scripts · 20 lines`, `#1 ✗ Run cargo test · exit 101`, `#1 ✎ edit src/a.rs (+3 −1)`.
 - **Questions:** an agent that needs your OK waits for you. Its command or diff shows above the input, which becomes the answer row: `y` to allow, `a` to allow it and the rest of that agent's task (the hard limits still ask), `n` to refuse, or `n <why>` to refuse and tell it why. Esc puts the question aside, and Enter on an empty line brings it back. A question takes the input only when you aren't typing, and anything that isn't an answer is sent as a normal message, so a message typed just as a question appears never becomes an answer.
+- **Inspect command output:** use `/agent <n> output` to open the latest captured output without filling the live chat with it.
+- **Model-call limit:** the question shows the model, its allowance and the recorded cost. Press `m` for another allowance on the same model, `e` to switch if offered, or `s` to stop and keep existing edits. The choices stay visible while you type.
+- **Automation:** the status line shows action approvals, model routing and the escalation policy. After repeated ordinary approvals or a per-agent `a` grant, OMX can suggest `/mode auto`. Tab fills the command, and submitting it changes the setting.
 - **Reports:** when an agent finishes, its report prints in a frame under a line with its tier, outcome, steps, cost and time. Its Markdown is drawn: headings, bullets, code blocks, and tables with box lines.
 - **Leaving:** if agents are still at work, Ctrl-D and `/exit` ask before stopping them.
 - **Next prompt:** after each answer and each agent report, the Simple model reads the end of the chat and the reports and suggests a next message of at most 20 words. It shows in grey in the empty input; Tab or → fills it in for you to edit or send, and typing anything else ignores it. It is one short call per turn, counted as overhead like routing. Turn it off with `suggest = false` under `[settings]`.
 
 With scripted input, or with `background_agents = false` under `[settings]`, every request runs in the chat, one at a time, as before.
+
+#### OpenSpec
+
+In an OpenSpec project, ask OMX to propose a feature, break down requirements, apply an active change, verify it or archive it. OMX can choose the workflow from the current request and announces what it selected. You can also use `/spec new <description>` or `/spec plan|apply|verify|archive [change]`. The agent refreshes the OpenSpec change before acting. Spec files and code changes use the normal approval policy.
+
+#### Answer feedback
+
+OMX can ask whether an answer solved your task. Reply with `/rate up`, `/rate down`, or `/rate skip`. For a background agent, include its number, for example `/rate #2 down incomplete`. Feedback stays in the local database. Use `/report quality` or `omx report --quality --project --json` to see counts by use case and model. The routing benchmark still scores the Conductor against labelled prompts. Set `feedback = false` under `[settings]` to turn off invitations.
+
+Use `/report quality project` to see evidence for routing the current project. Recommendations require at least 20 sampled ratings for each model in the same task cohort over 90 days. With `adaptive_routing = true` under `[settings]`, OMX can act on clear recommendations when the available alternative has comparable or lower token prices. It announces a change before the task runs. Pins, manual choices and teams retain control of routing.
 
 #### Measuring routing
 

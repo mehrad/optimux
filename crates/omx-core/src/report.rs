@@ -99,7 +99,7 @@ pub fn routing(store: &Store, project: Option<&str>, since: f64) -> Result<Routi
         }
         if let Some(ct) = conductor_tier {
             r.conductor_decided += 1;
-            r.conductor_kept += (ct == tier) as u64;
+            r.conductor_kept += (ct == tier.split('·').next().unwrap_or(&tier)) as u64;
         }
         r.conductor_errors += conductor_error.is_some() as u64;
     }
@@ -186,6 +186,8 @@ pub struct Report {
     pub reference: f64,
     /// Benchmark runs in the period, oldest first.
     pub bench_runs: Vec<RunRow>,
+    pub quality: Vec<crate::quality::Summary>,
+    pub recommendations: Vec<crate::quality::Recommendation>,
 }
 
 impl Report {
@@ -226,6 +228,11 @@ pub fn build(
         spent: sv.total.spent,
         reference: sv.total.reference,
         bench_runs: bench::load_runs(store, since)?,
+        quality: crate::quality::summarize(store, project, since)?,
+        recommendations: match project {
+            Some(key) => crate::quality::recommendations(store, config, key, now)?,
+            None => Vec::new(),
+        },
     })
 }
 

@@ -126,11 +126,18 @@ pub async fn run_turn(
     let specs: Vec<_> = tools::specs()
         .into_iter()
         .filter(|s| allowed.is_none_or(|a| a.contains(&s.name)))
+        .filter(|s| s.name != tools::OPEN_SPEC || crate::spec::initialized(&ctx.tools.project.root))
         // a reviewer only gets the shell (and it only reads there)
         .filter(|s| !ctx.tools.read_only || s.name == tools::EXECUTE_BASH)
         .collect();
     for step in 1..=max_steps.max(1) {
         tally.steps += 1;
+        ui.event(Event::ModelStep {
+            number: tally.steps,
+            model: model.into(),
+            cost: tally.cost,
+            unpriced: tally.calls_without_cost > 0,
+        });
         let req = ChatRequest {
             model: model.to_string(),
             messages: ctx

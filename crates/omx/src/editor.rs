@@ -471,7 +471,18 @@ impl<'a> State<'a> {
             }
             for (text, tint) in &q.lines {
                 for l in text.lines() {
-                    lines.push(p.tint(*tint, &fit(l, max)));
+                    let mut start = 0;
+                    let mut used = 0;
+                    for (index, ch) in l.char_indices() {
+                        let width = ch.width().unwrap_or(0);
+                        if used + width > max {
+                            lines.push(p.tint(*tint, &l[start..index]));
+                            start = index;
+                            used = 0;
+                        }
+                        used += width;
+                    }
+                    lines.push(p.tint(*tint, &l[start..]));
                 }
             }
         }
@@ -538,9 +549,8 @@ impl<'a> State<'a> {
                 Tint::Yellow,
                 "  An agent is waiting for you · Enter on an empty line to answer",
             ));
-        } else {
-            lines.push(status_line(&view.status, max, &p));
         }
+        lines.extend(status_lines(&view.status, max, &p));
         (lines, top + 1 + crow, ccol)
     }
 }
@@ -572,7 +582,7 @@ fn fit(s: &str, cols: usize) -> String {
     out
 }
 
-fn status_line(status: &Status, max: usize, p: &Painter) -> String {
+fn status_lines(status: &Status, max: usize, p: &Painter) -> Vec<String> {
     let sep = " · ";
     let mut kept: Vec<&(String, Tint, u8)> = status.iter().collect();
     let width = |k: &[&(String, Tint, u8)]| {
@@ -588,21 +598,25 @@ fn status_line(status: &Status, max: usize, p: &Painter) -> String {
         };
         kept.remove(i);
     }
+    let mut lines = Vec::new();
     let mut line = String::from("  ");
     let mut used = 2;
-    for (i, (text, tint, _)) in kept.iter().enumerate() {
-        let extra = if i == 0 { 0 } else { sep.width() };
-        if used + extra >= max {
-            break;
+    for (text, tint, _) in kept {
+        if used > 2 && used + sep.width() + text.width() > max {
+            lines.push(line);
+            line = String::from("  ");
+            used = 2;
         }
+        let extra = if used == 2 { 0 } else { sep.width() };
         let text = fit(text, max - used - extra);
-        if i > 0 {
+        if extra > 0 {
             line.push_str(&p.tint(Tint::Dim, sep));
         }
         used += extra + text.width();
         line.push_str(&p.tint(*tint, &text));
     }
-    line
+    lines.push(line);
+    lines
 }
 
 struct Painter(Colors);
@@ -760,7 +774,11 @@ pub fn read(state: &mut State, live: &mut dyn Live) -> std::io::Result<Input> {
             Some(_) if state.answering.is_none() => {}
             _ => state.end_answer(),
         }
-        state.hint = live.suggestion();
+        state.hint = if prompt.is_none() {
+            live.suggestion()
+        } else {
+            None
+        };
         *view = View {
             status: live.status(),
             panel: live.panel(ticks),
@@ -1110,9 +1128,29 @@ mod tests {
         let mut s = State::new(CMDS, &[]);
         typed(&mut s, "/");
         let (lines, ..) = s.frame(60, &status, Colors::None);
-        assert_eq!(lines.len(), 3 + CMDS.len());
+        assert_eq!(lines.len(), 4 + CMDS.len());
         assert!(lines[3].starts_with("❯ /help "), "{}", lines[3]);
         assert!(lines[5].contains("/router simple [model]"), "{}", lines[5]);
+    }
+
+    #[test]
+    fn narrow_layout_keeps_required_policy_fields_visible() {
+        let state = State::new(CMDS, &[]);
+        let view = View {
+            status: vec![
+                ("Actions SUPERVISED".into(), Tint::Teal, 0),
+                ("Routing AUTO".into(), Tint::Plain, 0),
+                ("Escalation ASK".into(), Tint::Plain, 0),
+            ],
+            ..Default::default()
+        };
+        for width in [24, 40, 80, 120] {
+            let (lines, ..) = state.frame(width, &view, Colors::None);
+            assert!(lines.iter().all(|line| line.width() < width), "{lines:?}");
+            for caption in ["Actions SUPERVISED", "Routing AUTO", "Escalation ASK"] {
+                assert!(lines.iter().any(|line| line.contains(caption)), "{lines:?}");
+            }
+        }
     }
 
     #[test]

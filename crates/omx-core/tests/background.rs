@@ -34,7 +34,7 @@ impl Ui for Quiet {
     async fn approve(&mut self, _: Ask<'_>) -> Answer {
         panic!("the chat side asks nothing")
     }
-    async fn step_limit(&mut self, _: &str, _: u32, _: &str) -> LimitChoice {
+    async fn step_limit(&mut self, _: omx_core::tools::StepLimit) -> LimitChoice {
         LimitChoice::Stop
     }
     async fn allow_costlier(&mut self, _: &str, _: &str, _: &str) -> bool {

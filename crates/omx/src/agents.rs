@@ -63,6 +63,9 @@ pub struct Agent {
     /// What it did last ("$ cargo test", "✎ edit src/a.rs").
     doing: String,
     steps: u32,
+    cost: f64,
+    unpriced: bool,
+    last_output: Option<(String, String)>,
     /// Everything it showed, for /agent <n>.
     log: Vec<String>,
     /// Answer text not yet in the log.
@@ -110,7 +113,9 @@ pub struct Hub {
     /// The project folder: paths in it are shown relative.
     root: String,
     /// An agent reported since [`Hub::take_finished`] was last called.
-    finished: bool,
+    finished: Vec<AgentId>,
+    pub ordinary_approvals: u8,
+    pub suggested_auto: bool,
 }
 
 /// Lines of an agent's thinking-out-loud (its plan) shown as it works.
@@ -164,7 +169,9 @@ impl Hub {
             out: Vec::new(),
             asked: 0,
             root: String::new(),
-            finished: false,
+            finished: Vec::new(),
+            ordinary_approvals: 0,
+            suggested_auto: false,
         }
     }
 
@@ -199,6 +206,9 @@ impl Hub {
             ended: None,
             doing: String::new(),
             steps: 0,
+            cost: 0.0,
+            unpriced: false,
+            last_output: None,
             log: Vec::new(),
             text: String::new(),
             report: None,
@@ -240,6 +250,17 @@ impl Hub {
                 match e {
                     Event::Text(t) => a.text.push_str(&t),
                     Event::Reasoning(_) => {}
+                    Event::ModelStep {
+                        number,
+                        model,
+                        cost,
+                        unpriced,
+                    } => {
+                        a.steps = number;
+                        a.model = model;
+                        a.cost = cost;
+                        a.unpriced = unpriced;
+                    }
                     Event::ToolStarted(_) => {
                         let said = a.flush_text();
                         let lines: Vec<&str> =
@@ -254,7 +275,6 @@ impl Hub {
                                 Tint::Dim,
                             ));
                         }
-                        a.steps += 1;
                     }
                     Event::Command(c) => {
                         a.flush_text();
@@ -264,8 +284,9 @@ impl Hub {
                         a.log.push(format!("$ {c}"));
                     }
                     Event::CommandDone(r) => {
-                        if let Some(c) = a.running.take() {
-                            let (verb, target) = crate::render::step(&c, &root);
+                        let command = a.running.take();
+                        if let Some(c) = &command {
+                            let (verb, target) = crate::render::step(c, &root);
                             let (what, ok) = outcome(&r);
                             shown.push((
                                 format!(
@@ -288,6 +309,9 @@ impl Hub {
                             a.log
                                 .push(format!("  … {} more lines", lines.len() - OUTPUT_LINES));
                         }
+                        if let Some(command) = command {
+                            a.last_output = Some((command, out));
+                        }
                         if r.exit_code != 0 {
                             a.log.push(format!("  exit {}", r.exit_code));
                         }
@@ -308,6 +332,10 @@ impl Hub {
                     Event::MemorySaved(s) => {
                         shown.push((format!("#{id} ● memory saved ({})", s.as_str()), Tint::Dim));
                         a.log.push(format!("Memory saved ({}).", s.as_str()))
+                    }
+                    Event::Announcement(n) => {
+                        a.log.push(n.clone());
+                        shown.push((format!("#{id} {n}"), Tint::Bold));
                     }
                     Event::Note(n) => {
                         a.flush_text();
@@ -360,13 +388,13 @@ impl Hub {
                 let lines = report_lines(a);
                 self.out.extend(lines);
                 self.questions.retain(|q| q.id != id);
-                self.finished = true;
+                self.finished.push(id);
             }
         }
     }
 
     /// Whether an agent reported since the last call.
-    pub fn take_finished(&mut self) -> bool {
+    pub fn take_finished(&mut self) -> Vec<AgentId> {
         std::mem::take(&mut self.finished)
     }
 
@@ -382,13 +410,30 @@ impl Hub {
         for a in active.iter().take(PANEL_ROWS) {
             let mut row = format!("#{} {} · {}", a.id, a.tier, short(&a.task, 40));
             if a.status == Status::Waiting {
-                rows.push((format!("? {row} · waiting for you"), Tint::Yellow));
+                rows.push((
+                    format!(
+                        "? #{id} {tier} · waiting for you · {task}",
+                        id = a.id,
+                        tier = a.tier,
+                        task = short(&a.task, 40)
+                    ),
+                    Tint::Yellow,
+                ));
                 continue;
             }
             if !a.doing.is_empty() {
                 row.push_str(&format!(" · {}", short(&a.doing, 40)));
             }
-            row.push_str(&format!(" · {}", took(a.elapsed())));
+            row.push_str(&format!(
+                " · {} calls · {} · {}",
+                a.steps,
+                if omx_core::pricing::is_subscription(&a.model) {
+                    "plan allowance".into()
+                } else {
+                    format!("${:.4}{}", a.cost, if a.unpriced { "+" } else { "" })
+                },
+                took(a.elapsed()),
+            ));
             let spin = SPINNER[(frame as usize + a.id as usize) % SPINNER.len()];
             rows.push((format!("{spin} {row}"), tier_tint(&a.tier)));
         }
@@ -458,16 +503,17 @@ impl Hub {
                 lines.push((why.clone(), Tint::Dim));
                 approve_hint
             }
-            Question::StepLimit { model, steps, alt } => {
-                lines.push((
-                    format!("{who}: {model} used all {steps} steps."),
-                    Tint::Bold,
-                ));
-                if alt.is_empty() {
-                    "m for more steps · s to stop".to_string()
-                } else {
-                    format!("m for more steps · e to move to {alt} · s to stop")
+            Question::StepLimit(limit) => {
+                lines.push((format!("{who} paused · {}", short(&a.task, 70)), Tint::Bold));
+                if !a.doing.is_empty() {
+                    lines.push((format!("Last action · {}", short(&a.doing, 70)), Tint::Dim));
                 }
+                lines.extend(
+                    crate::chat::step_limit_lines(limit)
+                        .into_iter()
+                        .map(|line| (line, Tint::Plain)),
+                );
+                "Choose an action".to_string()
             }
             Question::Costlier { model, why, alt } => {
                 lines.push((format!("{who}: {model}: {why}."), Tint::Yellow));
@@ -496,7 +542,7 @@ impl Hub {
                     || (matches!(lower.as_str(), "a" | "all") && ordinary(&p.question))
                     || refusal(&lower).is_some()
             }
-            Question::StepLimit { .. } => {
+            Question::StepLimit(_) => {
                 matches!(
                     lower.as_str(),
                     "" | "m" | "more" | "e" | "escalate" | "s" | "stop"
@@ -508,11 +554,17 @@ impl Hub {
 
     /// Answer the first question with what the user typed.
     pub fn answer(&mut self, text: &str) {
+        let t = text.trim();
+        let lower = t.to_lowercase();
+        if matches!(lower.as_str(), "e" | "escalate")
+            && self.questions.front().is_some_and(|p| matches!(&p.question, Question::StepLimit(limit) if limit.alternative.is_none()))
+        {
+            self.out.push(("No alternative model is available. Choose m to continue or s to stop.".into(), Tint::Yellow));
+            return;
+        }
         let Some(p) = self.questions.pop_front() else {
             return;
         };
-        let t = text.trim();
-        let lower = t.to_lowercase();
         let mut auto = false;
         let (reply, said) = match &p.question {
             Question::Approve(ask) => {
@@ -542,14 +594,17 @@ impl Hub {
                     },
                 }
             }
-            Question::StepLimit { steps, alt, .. } => match lower.as_str() {
+            Question::StepLimit(limit) => match lower.as_str() {
                 "m" | "more" => (
-                    Reply::Limit(LimitChoice::More(*steps)),
-                    format!("{steps} more steps"),
+                    Reply::Limit(LimitChoice::More(limit.allocation)),
+                    format!("can make up to {} more model calls", limit.allocation),
                 ),
-                "e" | "escalate" if !alt.is_empty() => (
+                "e" | "escalate" => (
                     Reply::Limit(LimitChoice::Escalate),
-                    format!("moved to {alt}"),
+                    format!(
+                        "switching to {}",
+                        limit.alternative.as_deref().unwrap_or_default()
+                    ),
                 ),
                 _ => (
                     Reply::Limit(LimitChoice::Stop),
@@ -561,6 +616,15 @@ impl Hub {
                 _ => (Reply::Yes(false), format!("not moved to {alt}")),
             },
         };
+        if matches!(reply, Reply::Answer(Answer::Reject(_))) {
+            self.ordinary_approvals = 0;
+        } else if ordinary(&p.question) {
+            self.ordinary_approvals = if auto {
+                2
+            } else {
+                self.ordinary_approvals.saturating_add(1)
+            };
+        }
         let _ = p.reply.send(reply);
         let id = p.id;
         // a plain "y" shows as the step itself; the rest is said here
@@ -674,6 +738,12 @@ impl Hub {
             Tint::Bold,
         )];
         lines.push((format!("Task: {}", a.task), Tint::Plain));
+        if a.last_output.is_some() {
+            lines.push((
+                format!("/agent {id} output shows the latest command output"),
+                Tint::Dim,
+            ));
+        }
         for l in &a.log {
             let tint = if l.starts_with("$ ") || l.starts_with('✎') {
                 Tint::Bold
@@ -688,6 +758,22 @@ impl Hub {
             lines.push((a.text.trim_end().to_string(), Tint::Plain));
         }
         Some(lines)
+    }
+
+    pub fn output(&self, id: AgentId) -> Option<Vec<(String, Tint)>> {
+        let (command, text) = self
+            .agents
+            .iter()
+            .find(|a| a.id == id)?
+            .last_output
+            .as_ref()?;
+        let mut out = vec![(format!("#{id} $ {command}"), Tint::Bold)];
+        if text.trim().is_empty() {
+            out.push(("The command produced no output.".into(), Tint::Dim));
+        } else {
+            out.extend(text.lines().map(|line| (line.to_string(), Tint::Plain)));
+        }
+        Some(out)
     }
 
     /// The reports of agents `ids`, one after another, for /compare (an
@@ -863,6 +949,9 @@ mod tests {
                 ended: None,
                 doing: String::new(),
                 steps: 0,
+                cost: 0.0,
+                unpriced: false,
+                last_output: None,
                 log: Vec::new(),
                 text: String::new(),
                 report: None,
@@ -911,13 +1000,14 @@ mod tests {
         assert!(
             panel[0]
                 .0
-                .starts_with("◓ #1 simple · task 1 · Run cargo test · 0s"),
+                .starts_with("◓ #1 simple · task 1 · Run cargo test · 0 calls · $0.0000 · 0s"),
             "{panel:?}"
         );
+        assert_eq!(h.output(1).unwrap()[1].0, "ok");
         let log = h.detail(1).unwrap();
         let text: Vec<&str> = log.iter().map(|(l, _)| l.as_str()).collect();
         assert_eq!(
-            &text[2..],
+            &text[3..],
             ["Plan: 1. test", "$ cargo test", "  ok", "  exit 1"]
         );
         // the chat sees the plan and one line per step as they happen
@@ -1048,8 +1138,8 @@ mod tests {
         assert!(h.agent_work(3).contains("#1 simple"));
         assert!(!h.agent_work(1).contains("- #1 "));
         // the chat asks for a next-prompt suggestion once per report
-        assert!(h.take_finished());
-        assert!(!h.take_finished());
+        assert_eq!(h.take_finished(), vec![2]);
+        assert!(h.take_finished().is_empty());
     }
 
     #[test]
@@ -1113,6 +1203,45 @@ mod tests {
     }
 
     #[test]
+    fn a_paused_agent_keeps_its_budget_question_open_if_no_alternative_exists() {
+        let mut hub = hub_with(1);
+        let (tx, mut rx) = oneshot::channel();
+        send(
+            &mut hub,
+            AgentMsg::Ask(
+                1,
+                Question::StepLimit(omx_core::tools::StepLimit {
+                    model: "test-model".into(),
+                    allocation: 3,
+                    total_steps: 6,
+                    cost: 0.014,
+                    ..Default::default()
+                }),
+                tx,
+            ),
+        );
+        let prompt = hub.prompt().unwrap();
+        assert!(
+            prompt
+                .lines
+                .iter()
+                .any(|(line, _)| line.contains("3 of 3 model calls (6 total)"))
+        );
+        assert!(
+            prompt
+                .lines
+                .iter()
+                .any(|(line, _)| line.contains("$0.0140"))
+        );
+        assert!(!prompt.lines.iter().any(|(line, _)| line.starts_with("e ")));
+        hub.answer("e");
+        assert_eq!(hub.prompt().unwrap().key, prompt.key);
+        assert!(rx.try_recv().is_err());
+        hub.answer("m");
+        assert_eq!(rx.try_recv().unwrap(), Reply::Limit(LimitChoice::More(3)));
+    }
+
+    #[test]
     fn stopping_drops_its_questions_and_later_messages() {
         let mut h = hub_with(1);
         let (tx, mut rx) = oneshot::channel();
@@ -1120,11 +1249,12 @@ mod tests {
             &mut h,
             AgentMsg::Ask(
                 1,
-                Question::StepLimit {
+                Question::StepLimit(omx_core::tools::StepLimit {
                     model: "m".into(),
-                    steps: 8,
-                    alt: String::new(),
-                },
+                    allocation: 8,
+                    total_steps: 8,
+                    ..Default::default()
+                }),
                 tx,
             ),
         );

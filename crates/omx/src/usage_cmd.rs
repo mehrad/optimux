@@ -40,7 +40,12 @@ fn breakdown(title: &str, period: &Period) {
         println!("  {}", row(role, t));
     }
     for (model, t) in &period.by_model {
-        println!("  {model}\n  {}", row("", t));
+        let billing = if omx_core::pricing::is_subscription(model) {
+            " (ChatGPT plan allowance)"
+        } else {
+            ""
+        };
+        println!("  {model}{billing}\n  {}", row("", t));
     }
 }
 
@@ -96,11 +101,24 @@ pub fn run(app: &App, this_project: bool) -> Result<()> {
         );
     }
     if s.all_time.total.calls_without_cost > 0 || sv.not_measured_calls > 0 {
-        println!(
-            "\n* {} calls have no known price; set input/output_cost_per_mtok for their model in {}.",
-            s.all_time.total.calls_without_cost,
-            app.loaded.paths.config().display()
-        );
+        let subscription = entries
+            .iter()
+            .filter(|entry| omx_core::pricing::is_subscription(&entry.model))
+            .count() as u64;
+        if subscription > 0 {
+            println!("\n* {subscription} calls used ChatGPT plan allowance.");
+        }
+        let unknown = s
+            .all_time
+            .total
+            .calls_without_cost
+            .saturating_sub(subscription);
+        if unknown > 0 {
+            println!(
+                "\n* {unknown} calls have an unknown API price. Model prices can be set in {}.",
+                app.loaded.paths.config().display()
+            );
+        }
     }
     Ok(())
 }

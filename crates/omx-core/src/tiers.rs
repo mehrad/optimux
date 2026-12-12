@@ -122,7 +122,13 @@ pub fn fallback_for(
 ) -> Option<(Tier, String)> {
     let other = tier.other();
     let m = model_of(routing, other);
-    if m.is_empty() || m == model || !cooldowns.is_available(m) {
+    if m.is_empty()
+        || m == model
+        || !cooldowns.is_available(m)
+        || (crate::pricing::is_subscription(model)
+            && !crate::pricing::is_subscription(m)
+            && !crate::pricing::is_local(m))
+    {
         return None;
     }
     Some((other, m.to_string()))
@@ -150,10 +156,16 @@ fn outcome_name(o: Outcome) -> &'static str {
     }
 }
 
-fn insert_task(store: &Store, id: &str, session: &str, project: &str) -> crate::Result<()> {
+fn insert_task(
+    store: &Store,
+    id: &str,
+    session: &str,
+    project: &str,
+    message: &str,
+) -> crate::Result<()> {
     store.conn().execute(
-        "INSERT INTO tasks (id, ts, session, project, kind) VALUES (?1, ?2, ?3, ?4, 'chat')",
-        params![id, store::now(), session, project],
+        "INSERT INTO tasks (id, ts, session, project, kind, use_case) VALUES (?1, ?2, ?3, ?4, 'chat', ?5)",
+        params![id, store::now(), session, project, crate::quality::use_case(message)],
     )?;
     Ok(())
 }
@@ -168,6 +180,7 @@ pub struct TaskRow {
     pub conductor_error: Option<String>,
     pub escalation_reason: Option<String>,
     pub outcome: String,
+    pub adaptive_rule: Option<String>,
 }
 
 fn finish_task(
@@ -180,7 +193,7 @@ fn finish_task(
     store.conn().execute(
         "UPDATE tasks SET tier = ?2, model = ?3, conductor_model = ?4, conductor_tier = ?5, conductor_error = ?6,
             escalated = ?7, escalation_reason = ?8, outcome = ?9, steps = ?10, calls = ?11, cost = ?12,
-            calls_without_cost = ?13, duration_ms = ?14 WHERE id = ?1",
+            calls_without_cost = ?13, duration_ms = ?14, adaptive_rule = ?15 WHERE id = ?1",
         params![
             id,
             row.tier,
@@ -196,6 +209,7 @@ fn finish_task(
             tally.cost,
             tally.calls_without_cost,
             ms as i64,
+            row.adaptive_rule,
         ],
     )?;
     Ok(())
@@ -252,7 +266,7 @@ async fn resolve_tier(
     if off && let Some(t) = session.tier {
         return Ok((t, false, Team::Solo)); // Conductor off: only escalation changes the tier
     }
-    let tier = match (d.tier, session.tier) {
+    let mut tier = match (d.tier, session.tier) {
         (Tier::Complex, prev) => {
             if prev == Some(Tier::Simple) {
                 ui.event(Event::Note(
@@ -271,6 +285,29 @@ async fn resolve_tier(
         }
         (Tier::Simple, _) => Tier::Simple,
     };
+    if ctx.config.settings.adaptive_routing
+        && !chat
+        && !off
+        && d.note.is_empty()
+        && team == Team::Solo
+        && tier == d.tier
+        && ctx.config.settings.pair.is_empty()
+        && !ctx.tools.read_only
+        && ctx.cooldowns.is_available(model_of(routing, tier.other()))
+        && let Ok(advice) =
+            crate::quality::recommendations(store, ctx.config, ctx.project_key, store::now())
+        && let Some(pick) = advice
+            .iter()
+            .find(|item| item.tier == tier && item.use_case == crate::quality::use_case(prompt))
+    {
+        ui.event(Event::Announcement(format!(
+            "Routing · {} for {} ({} helpful of {} sampled ratings, compared with {} of {} for {}).",
+            pick.candidate, pick.use_case, pick.candidate_positive, pick.candidate_total,
+            pick.original_positive, pick.original_total, pick.original,
+        )));
+        row.adaptive_rule = Some(crate::quality::ADAPTIVE_RULE.into());
+        tier = tier.other();
+    }
     session.tier = Some(tier);
     Ok((tier, chat, team))
 }
@@ -380,7 +417,7 @@ pub fn begin_named(
     model: &str,
 ) -> crate::Result<Begun> {
     let task_id = new_id("t");
-    insert_task(store, &task_id, &session.id, ctx.project_key)?;
+    insert_task(store, &task_id, &session.id, ctx.project_key, message)?;
     let mut b = Begun {
         task_id,
         seat: Seat::Override,
@@ -418,7 +455,7 @@ pub fn begin_tier(
         )));
     }
     let task_id = new_id("t");
-    insert_task(store, &task_id, &session.id, ctx.project_key)?;
+    insert_task(store, &task_id, &session.id, ctx.project_key, message)?;
     Ok(Begun {
         task_id,
         seat: Seat::Tier(tier),
@@ -536,7 +573,7 @@ pub async fn begin(
         }
     }
     let task_id = new_id("t");
-    insert_task(store, &task_id, &session.id, ctx.project_key)?;
+    insert_task(store, &task_id, &session.id, ctx.project_key, message)?;
     let mut b = Begun {
         task_id,
         seat: Seat::Override,
@@ -637,12 +674,20 @@ pub async fn finish(
         &b.tally,
         b.started.elapsed().as_millis() as u64,
     )?;
-    if b.agent {
-        store.conn().execute(
-            "UPDATE tasks SET kind = 'agent' WHERE id = ?1",
-            params![task_id],
-        )?;
-    }
+    store.conn().execute(
+        "UPDATE tasks SET kind = ?2, agent_role = ?3 WHERE id = ?1",
+        params![
+            task_id,
+            if b.agent { "agent" } else { "chat" },
+            if b.review {
+                "reviewer"
+            } else if b.agent {
+                "executor"
+            } else {
+                "chat"
+            }
+        ],
+    )?;
     result.map(|_| task_id)
 }
 
@@ -795,11 +840,19 @@ async fn run_request(
                 _ => None,
             };
             let alt_model = alt.map(|a| a.1).unwrap_or_default();
-            match ui.step_limit(&model, steps, &alt_model).await {
+            let limit = crate::tools::StepLimit {
+                model: model.clone(),
+                allocation: steps.max(1),
+                total_steps: tally.steps,
+                cost: tally.cost,
+                unpriced: tally.calls_without_cost > 0,
+                alternative: (!alt_model.is_empty()).then(|| alt_model.clone()),
+            };
+            match ui.step_limit(limit).await {
                 LimitChoice::More(n) => {
                     steps = n.max(1);
                     ui.event(Event::Note(format!(
-                        "{model} goes on for {steps} more steps."
+                        "{model} can make up to {steps} more model calls."
                     )));
                     result =
                         agent::run_turn(ctx, store, ui, &model, role, &mut messages, steps, tally)
@@ -864,7 +917,7 @@ async fn run_request(
                 ui.event(Event::Note(format!("{reason}. {hint}")));
             } else if reason.starts_with("step limit") {
                 ui.event(Event::Note(format!(
-                    "{model} used all {steps} steps for this request."
+                    "{model} reached its limit of {steps} model calls for this request."
                 )));
             }
             break 'request;
@@ -907,7 +960,7 @@ async fn run_request(
         session.last_turn_ok = matches!(result, Ok(Outcome::Ok));
         match result {
             Ok(Outcome::LoopLimit) => ui.event(Event::Note(format!(
-                "{model} used all {steps} steps for this request."
+                "{model} reached its limit of {steps} model calls for this request."
             ))),
             Err(f) => ui.event(Event::Note(format!(
                 "{reason}. Fallback {model} also failed: {}",
