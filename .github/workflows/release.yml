@@ -3,8 +3,12 @@
 # GitHub Release. install.sh downloads them,
 # so nobody needs Rust to install omx.
 #
-# The Apple Silicon build (omx-aarch64-apple-darwin) isn't built here. After
-# a release, build it on an Apple Silicon Mac from the tag and upload it:
+# The Apple Silicon build (omx-aarch64-apple-darwin) runs on a self-hosted
+# runner on the maintainer's Mac (labels self-hosted, macOS, ARM64,
+# omx-release), after the release is out: GitHub's macOS arm64 runners often
+# can't be had. If that Mac is off, the job waits (up to 24 hours) and the
+# other builds are already published. To do it by hand instead, on an Apple
+# Silicon Mac at the tag:
 #   cargo build --release --locked -p omx
 #   tar -C target/release -czf omx-aarch64-apple-darwin.tar.gz omx
 #   shasum -a 256 omx-aarch64-apple-darwin.tar.gz > omx-aarch64-apple-darwin.tar.gz.sha256
@@ -46,10 +50,8 @@ jobs:
           - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
           - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
           - { os: macos-15-intel, target: x86_64-apple-darwin }
-          # aarch64-apple-darwin is built by hand on an Apple Silicon Mac and
-          # uploaded to the release (see the top of this file):
-          # GitHub's macOS arm64 runners often can't be had, and one missing
-          # build stops the whole release.
+          # aarch64-apple-darwin is built by the mac-arm64 job below, after
+          # the release: one missing build would stop the whole release.
     steps:
       - uses: actions/checkout@v7
         with:
@@ -103,3 +105,43 @@ jobs:
           else
             gh release create "$TAG" dist/* --title "omx $TAG" --generate-notes
           fi
+
+  # Apple Silicon, on the self-hosted runner (see the top of this file). It
+  # adds its files to the release the job above published.
+  mac-arm64:
+    needs: release
+    # only for this repository, never for a fork's copy of this workflow
+    if: github.repository == 'mehrad/optimux'
+    runs-on: [self-hosted, macOS, ARM64, omx-release]
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+      - name: Check the tag matches the crate version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "v$version" != "$TAG" ]; then
+            echo "::error::tag $TAG doesn't match version $version in Cargo.toml"
+            exit 1
+          fi
+      - name: Build
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup show active-toolchain || rustup toolchain install
+          cargo build --release --locked -p omx
+      - name: Package
+        run: |
+          name=omx-aarch64-apple-darwin
+          rm -rf dist && mkdir dist
+          tar -C target/release -czf "dist/$name.tar.gz" omx
+          (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
+          file target/release/omx | grep -q arm64
+          ./target/release/omx --version
+      - name: Add the files to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release upload "$TAG" dist/* --clobber
