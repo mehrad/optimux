@@ -168,7 +168,12 @@ pub enum Event {
     /// The model started a tool call (name only; arguments are still streaming).
     ToolStarted(String),
     /// Executor model-call iteration, cumulative across the task.
-    ModelStep(u32),
+    ModelStep {
+        number: u32,
+        model: String,
+        cost: f64,
+        unpriced: bool,
+    },
     /// A command is about to run (after approval, or allowed by the level).
     Command(String),
     CommandDone(ExecResult),

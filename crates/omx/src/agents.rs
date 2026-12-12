@@ -63,6 +63,9 @@ pub struct Agent {
     /// What it did last ("$ cargo test", "✎ edit src/a.rs").
     doing: String,
     steps: u32,
+    cost: f64,
+    unpriced: bool,
+    last_output: Option<(String, String)>,
     /// Everything it showed, for /agent <n>.
     log: Vec<String>,
     /// Answer text not yet in the log.
@@ -203,6 +206,9 @@ impl Hub {
             ended: None,
             doing: String::new(),
             steps: 0,
+            cost: 0.0,
+            unpriced: false,
+            last_output: None,
             log: Vec::new(),
             text: String::new(),
             report: None,
@@ -244,7 +250,17 @@ impl Hub {
                 match e {
                     Event::Text(t) => a.text.push_str(&t),
                     Event::Reasoning(_) => {}
-                    Event::ModelStep(n) => a.steps = n,
+                    Event::ModelStep {
+                        number,
+                        model,
+                        cost,
+                        unpriced,
+                    } => {
+                        a.steps = number;
+                        a.model = model;
+                        a.cost = cost;
+                        a.unpriced = unpriced;
+                    }
                     Event::ToolStarted(_) => {
                         let said = a.flush_text();
                         let lines: Vec<&str> =
@@ -268,8 +284,9 @@ impl Hub {
                         a.log.push(format!("$ {c}"));
                     }
                     Event::CommandDone(r) => {
-                        if let Some(c) = a.running.take() {
-                            let (verb, target) = crate::render::step(&c, &root);
+                        let command = a.running.take();
+                        if let Some(c) = &command {
+                            let (verb, target) = crate::render::step(c, &root);
                             let (what, ok) = outcome(&r);
                             shown.push((
                                 format!(
@@ -291,6 +308,9 @@ impl Hub {
                         if lines.len() > OUTPUT_LINES {
                             a.log
                                 .push(format!("  … {} more lines", lines.len() - OUTPUT_LINES));
+                        }
+                        if let Some(command) = command {
+                            a.last_output = Some((command, out));
                         }
                         if r.exit_code != 0 {
                             a.log.push(format!("  exit {}", r.exit_code));
@@ -390,13 +410,30 @@ impl Hub {
         for a in active.iter().take(PANEL_ROWS) {
             let mut row = format!("#{} {} · {}", a.id, a.tier, short(&a.task, 40));
             if a.status == Status::Waiting {
-                rows.push((format!("? {row} · waiting for you"), Tint::Yellow));
+                rows.push((
+                    format!(
+                        "? #{id} {tier} · waiting for you · {task}",
+                        id = a.id,
+                        tier = a.tier,
+                        task = short(&a.task, 40)
+                    ),
+                    Tint::Yellow,
+                ));
                 continue;
             }
             if !a.doing.is_empty() {
                 row.push_str(&format!(" · {}", short(&a.doing, 40)));
             }
-            row.push_str(&format!(" · {} calls · {}", a.steps, took(a.elapsed())));
+            row.push_str(&format!(
+                " · {} calls · {} · {}",
+                a.steps,
+                if omx_core::pricing::is_subscription(&a.model) {
+                    "plan allowance".into()
+                } else {
+                    format!("${:.4}{}", a.cost, if a.unpriced { "+" } else { "" })
+                },
+                took(a.elapsed()),
+            ));
             let spin = SPINNER[(frame as usize + a.id as usize) % SPINNER.len()];
             rows.push((format!("{spin} {row}"), tier_tint(&a.tier)));
         }
@@ -701,6 +738,12 @@ impl Hub {
             Tint::Bold,
         )];
         lines.push((format!("Task: {}", a.task), Tint::Plain));
+        if a.last_output.is_some() {
+            lines.push((
+                format!("/agent {id} output shows the latest command output"),
+                Tint::Dim,
+            ));
+        }
         for l in &a.log {
             let tint = if l.starts_with("$ ") || l.starts_with('✎') {
                 Tint::Bold
@@ -715,6 +758,22 @@ impl Hub {
             lines.push((a.text.trim_end().to_string(), Tint::Plain));
         }
         Some(lines)
+    }
+
+    pub fn output(&self, id: AgentId) -> Option<Vec<(String, Tint)>> {
+        let (command, text) = self
+            .agents
+            .iter()
+            .find(|a| a.id == id)?
+            .last_output
+            .as_ref()?;
+        let mut out = vec![(format!("#{id} $ {command}"), Tint::Bold)];
+        if text.trim().is_empty() {
+            out.push(("The command produced no output.".into(), Tint::Dim));
+        } else {
+            out.extend(text.lines().map(|line| (line.to_string(), Tint::Plain)));
+        }
+        Some(out)
     }
 
     /// The reports of agents `ids`, one after another, for /compare (an
@@ -890,6 +949,9 @@ mod tests {
                 ended: None,
                 doing: String::new(),
                 steps: 0,
+                cost: 0.0,
+                unpriced: false,
+                last_output: None,
                 log: Vec::new(),
                 text: String::new(),
                 report: None,
@@ -938,13 +1000,14 @@ mod tests {
         assert!(
             panel[0]
                 .0
-                .starts_with("◓ #1 simple · task 1 · Run cargo test · 0 calls · 0s"),
+                .starts_with("◓ #1 simple · task 1 · Run cargo test · 0 calls · $0.0000 · 0s"),
             "{panel:?}"
         );
+        assert_eq!(h.output(1).unwrap()[1].0, "ok");
         let log = h.detail(1).unwrap();
         let text: Vec<&str> = log.iter().map(|(l, _)| l.as_str()).collect();
         assert_eq!(
-            &text[2..],
+            &text[3..],
             ["Plan: 1. test", "$ cargo test", "  ok", "  exit 1"]
         );
         // the chat sees the plan and one line per step as they happen

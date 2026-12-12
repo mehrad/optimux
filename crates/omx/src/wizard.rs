@@ -745,7 +745,11 @@ fn run_setup(app: &mut App) -> Result<()> {
     let _ctrl_c = CtrlC::catch();
     let teal = Style::new().color256(37).bold();
     let dim = Style::new().dim();
-    println!("\n  omx sends each request to one of three models:");
+    println!("\n  Model setup · provider API key / local Ollama / ChatGPT via Codex");
+    if crate::codex::executable().is_none() {
+        println!("  ChatGPT via Codex requires an available Codex CLI.");
+    }
+    println!("  omx sends each request to one of three models:");
     for r in &ROLES {
         println!(
             "    {} {:<10} {}",

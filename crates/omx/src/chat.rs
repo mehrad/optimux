@@ -109,8 +109,8 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         name: "/agent",
-        args: "<n>",
-        what: "everything agent n did, and its report",
+        args: "<n> [output]",
+        what: "show the agent log or open its latest command output",
     },
     Command {
         name: "/stop",
@@ -465,7 +465,7 @@ impl Ui for TerminalUi {
                 self.mid_line = !t.ends_with('\n');
                 let _ = std::io::stdout().flush();
             }
-            Event::ToolStarted(_) | Event::ModelStep(_) => {}
+            Event::ToolStarted(_) | Event::ModelStep { .. } => {}
             Event::Command(c) => {
                 let s = self.style.bold(&format!("$ {c}"));
                 self.line(&s);
@@ -1211,14 +1211,24 @@ pub async fn run(app: &mut App) -> Result<()> {
             }
             "/agent" => {
                 hub.drain();
-                match arg
+                let (id, action) = arg
+                    .split_once(char::is_whitespace)
+                    .map(|(id, action)| (id, action.trim()))
+                    .unwrap_or((arg, ""));
+                match id
                     .trim_start_matches('#')
                     .parse()
                     .ok()
-                    .and_then(|n| hub.detail(n))
-                {
+                    .and_then(|n| match action {
+                        "" => hub.detail(n),
+                        "output" => hub.output(n),
+                        _ => None,
+                    }) {
                     Some(lines) => print_tinted(&style, &lines),
-                    None => println!("{}", style.warn("Use /agent <n>; /agents lists them.")),
+                    None => println!(
+                        "{}",
+                        style.warn("Use /agent <n> [output]. /agents lists IDs.")
+                    ),
                 }
                 continue;
             }

@@ -132,7 +132,12 @@ pub async fn run_turn(
         .collect();
     for step in 1..=max_steps.max(1) {
         tally.steps += 1;
-        ui.event(Event::ModelStep(tally.steps));
+        ui.event(Event::ModelStep {
+            number: tally.steps,
+            model: model.into(),
+            cost: tally.cost,
+            unpriced: tally.calls_without_cost > 0,
+        });
         let req = ChatRequest {
             model: model.to_string(),
             messages: ctx
