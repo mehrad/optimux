@@ -177,6 +177,11 @@ pub struct Settings {
     /// others only read and review. Empty = off: a pair costs about twice.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub pair: Vec<String>,
+    /// With background agents, the Conductor may start a team on its own:
+    /// a split (one agent per independent part) or a pair (one changes,
+    /// one reviews). The chat announces it. Off = one agent per task;
+    /// `/split` and `/pair` still work.
+    pub auto_team: bool,
 }
 
 /// How the agent of a tier works (`[agents.simple]`, `[agents.complex]`),
@@ -231,6 +236,7 @@ impl Default for Settings {
             auto_read: true,
             suggest: true,
             pair: Vec::new(),
+            auto_team: true,
         }
     }
 }

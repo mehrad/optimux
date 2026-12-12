@@ -518,3 +518,94 @@ fn ultrathink_is_a_word_and_only_known_models_think_harder() {
         assert!(!can_think_harder(m), "{m}");
     }
 }
+
+#[tokio::test]
+async fn the_conductor_flags_a_split_and_the_planner_makes_the_parts() {
+    use omx_core::team::{self, Team};
+    let (w, mut store) = world();
+    let config = config(CONDUCTOR);
+    let p = MockProvider::new();
+    p.text(CONDUCTOR, r#"{"complexity": "complex", "team": "split"}"#);
+    p.text(
+        COMPLEX,
+        r#"{"parts": [
+            {"title": "tests", "task": "Add tests for a.rs", "tier": "simple", "files": ["a.rs"]},
+            {"title": "docs", "task": "Document b in README.md", "tier": "complex", "files": ["README.md"]}
+        ]}"#,
+    );
+    let c = ctx(&w, &p, &config);
+    let mut ui = TestUi::default();
+    let mut session = Session::new("s1");
+    session
+        .history
+        .push(omx_core::llm::Message::user("we talked about a.rs"));
+    let ask = "add tests for a.rs and document b";
+    let mut b = tiers::begin(&c, &mut store, &mut ui, &mut session, ask)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(b.team, Team::Split);
+    let context = team::context(&session.history, "");
+    let parts = tiers::plan_split(&c, &mut store, &mut b, ask, &context)
+        .await
+        .unwrap();
+    assert_eq!(parts.len(), 2);
+    // the planner is the complex model and sees the task and the chat
+    let call = p.calls().last().unwrap().clone();
+    assert_eq!(call.model, COMPLEX);
+    assert!(call.messages[1].content.contains(ask));
+    assert!(call.messages[1].content.contains("we talked about a.rs"));
+    // the routed request becomes the first part; the others get new tasks
+    b.reassign(&parts[0].task, parts[0].tier, &config.routing);
+    assert_eq!(
+        (b.role(), b.model(), b.message()),
+        ("simple", SIMPLE, "Add tests for a.rs")
+    );
+    let second =
+        tiers::begin_tier(&c, &mut store, &session, &parts[1].task, parts[1].tier).unwrap();
+    assert_eq!((second.role(), second.model()), ("complex", COMPLEX));
+    assert_ne!(second.task_id(), b.task_id());
+    // the planner's call is metered under its own role
+    let rows = usage::read_entries(&store, None, 0.0).unwrap();
+    let roles: Vec<&str> = rows.iter().map(|e| e.role.as_str()).collect();
+    assert_eq!(roles, ["conductor", "planner"]);
+}
+
+#[tokio::test]
+async fn no_team_without_the_conductors_word_or_a_usable_plan() {
+    use omx_core::team::Team;
+    let (w, mut store) = world();
+    let config = config(CONDUCTOR);
+    let p = MockProvider::new();
+    let c = ctx(&w, &p, &config);
+    let mut ui = TestUi::default();
+    // the Conductor asks for a pair
+    p.text(CONDUCTOR, r#"{"complexity": "complex", "team": "pair"}"#);
+    let mut session = Session::new("s1");
+    let b = tiers::begin(&c, &mut store, &mut ui, &mut session, "rework auth")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(b.team, Team::Pair);
+    // an answer that isn't JSON: one agent
+    p.text(CONDUCTOR, "split it, I'd say");
+    let mut session = Session::new("s2");
+    let b = tiers::begin(&c, &mut store, &mut ui, &mut session, "x")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(b.team, Team::Solo);
+    // ultrathink skips the Conductor: one agent
+    let mut session = Session::new("s3");
+    let mut b = tiers::begin(&c, &mut store, &mut ui, &mut session, "ultrathink x")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(b.team, Team::Solo);
+    // a plan with nothing to split says why
+    p.text(COMPLEX, r#"{"parts": []}"#);
+    let why = tiers::plan_split(&c, &mut store, &mut b, "x", "")
+        .await
+        .unwrap_err();
+    assert!(why.contains("no independent parts"), "{why}");
+}

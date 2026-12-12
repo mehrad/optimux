@@ -26,6 +26,7 @@ pub mod router;
 pub mod security;
 pub mod store;
 pub mod suggest;
+pub mod team;
 pub mod tiers;
 pub mod tools;
 pub mod usage;

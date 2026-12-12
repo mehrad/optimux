@@ -71,6 +71,8 @@ Commands inside the chat. At a terminal, typing `/` opens a menu of them that na
 | `/agent <n>` | Everything agent n did (commands, output, diffs) and its report |
 | `/stop <n\|all>` | Stop a background agent, or all of them |
 | `/pair [agent agent…] <task>` | Run one task on two (or more) named agents at once: the first makes the changes, the others only read and review |
+| `/split [task]` | Split a task into independent parts, one background agent each (2 to 4). With no task, it splits the latest plan or task in the chat |
+| `/mode teams on\|off` | Let the Conductor start a split or a pair on its own (on by default) |
 | `/compare <n> <n>` | The reports of agents n and n, one after the other |
 | `/simple [msg]`, `/complex [msg]` | Pin this chat to the cheap or the strong model |
 | `ultrathink` in a message | Send that message to the Complex model, thinking as hard as it can |
@@ -159,6 +161,7 @@ confirm_auto_escalate = true   # ask before a stuck request moves to Complex
 command_timeout = 120
 background_agents = true       # at a terminal, tasks run as background agents
 suggest = true                 # suggest a next message after each answer (Tab takes it)
+auto_team = true               # the Conductor may split a task across agents or start a pair (announced)
 # pair = ["claude", "gpt"]     # every complex task runs on these named agents (about twice the cost; off by default)
 
 # How each tier's agent works (all optional; omx has a default for each)
@@ -196,6 +199,12 @@ At every level omx asks before anything that publishes, deletes, installs, uses 
 A project can have its own `.omx/config.toml`, which may set only `[routing]`, the step limits, `command_timeout`, and its tier agents' `max_steps`, `tools` and `plan_first` (not their `instructions`). It can't add named agents or set `pair`: which paid models run side by side is up to you.
 
 **Pairs.** `/pair claude gpt <task>` starts agent #n on `claude` and #n+1 on `gpt`, without asking the Conductor. The first one makes the changes. The others are reviewers: they get only the shell, and only commands that read (`ls`, `cat`, `grep`, `git diff`…) inside the project run; anything else is refused without asking you. Each reports when it's done; `/compare n n+1` shows both reports. The panel and `/agents` show them as `complex·claude` and `complex·gpt`, and `/usage` splits the cost by model.
+
+**Teams on their own.** When the Conductor routes a task, it may also say that a team would do it better. This uses the same routing call, so it costs nothing extra. The chat announces every team in color before it starts:
+- **Split:** the task has independent parts in different files, e.g. "add tests for pricing.rs, router.rs and usage.rs", or "do that plan in parallel". One planner call on the Complex model breaks it into 2 to 4 parts, with no file in two parts. It reads the recent chat and the agents' reports, so "split the plan from #3" works. Each part runs as an agent of its own tier and is told its files and who does the rest.
+- **Pair:** one risky complex change (security, data, concurrency). The task runs on `settings.pair` when it is set. Otherwise the Complex agent makes the changes and a Simple agent reviews them, read-only.
+
+If the planner finds nothing to split, one agent does the task and the chat says why. `/mode teams off` (`auto_team = false`) gives one agent per task again; `/split` and `/pair` still work.
 
 ### Development
 
