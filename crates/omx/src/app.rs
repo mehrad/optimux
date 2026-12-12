@@ -21,6 +21,8 @@ impl App {
         let retired_chatgpt_routing = loaded.config.remove_retired_chatgpt_models();
         let store = Store::open(&paths.db())
             .with_context(|| format!("opening {}", paths.db().display()))?;
+        // calls made before their model had a price get one now
+        let _ = omx_core::usage::reprice(&store, &loaded.config);
         let cwd = std::env::current_dir().context("reading the current folder")?;
         Ok(App {
             loaded,
