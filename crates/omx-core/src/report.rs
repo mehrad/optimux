@@ -187,6 +187,7 @@ pub struct Report {
     /// Benchmark runs in the period, oldest first.
     pub bench_runs: Vec<RunRow>,
     pub quality: Vec<crate::quality::Summary>,
+    pub recommendations: Vec<crate::quality::Recommendation>,
 }
 
 impl Report {
@@ -228,6 +229,10 @@ pub fn build(
         reference: sv.total.reference,
         bench_runs: bench::load_runs(store, since)?,
         quality: crate::quality::summarize(store, project, since)?,
+        recommendations: match project {
+            Some(key) => crate::quality::recommendations(store, config, key, now)?,
+            None => Vec::new(),
+        },
     })
 }
 

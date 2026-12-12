@@ -121,6 +121,8 @@ In an OpenSpec project, ask OMX to propose a feature, break down requirements, a
 
 OMX can ask whether an answer solved your task. Reply with `/rate up`, `/rate down`, or `/rate skip`. For a background agent, include its number, for example `/rate #2 down incomplete`. Feedback stays in the local database. Use `/report quality` or `omx report --quality --project --json` to see counts by use case and model. The routing benchmark still scores the Conductor against labelled prompts. Set `feedback = false` under `[settings]` to turn off invitations.
 
+Use `/report quality project` to see evidence for routing the current project. Recommendations require at least 20 sampled ratings for each model in the same task cohort over 90 days. With `adaptive_routing = true` under `[settings]`, OMX can act on clear recommendations when the available alternative has comparable or lower token prices. It announces a change before the task runs. Pins, manual choices and teams retain control of routing.
+
 #### Measuring routing
 
 `omx bench` sends each prompt of a labelled suite to the Conductor, the same call the chat makes, and scores what it picks: `chat`, `simple` or `complex`. Only the Conductor runs, so a run of the bundled suite (56 prompts) costs a few cents or less. It prints the estimate and asks before it starts; `--yes` skips the question.

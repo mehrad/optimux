@@ -157,6 +157,7 @@ pub const MIGRATIONS: &[&str] = &[
         updated_at REAL NOT NULL
     );
     "#,
+    "ALTER TABLE tasks ADD COLUMN adaptive_rule TEXT;",
 ];
 
 /// An open database with the schema up to date.

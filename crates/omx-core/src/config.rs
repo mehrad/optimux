@@ -174,6 +174,8 @@ pub struct Settings {
     pub suggest: bool,
     /// Invite optional local feedback after selected interactive answers.
     pub feedback: bool,
+    /// Allow conservative, project-scoped routing changes based on sampled ratings.
+    pub adaptive_routing: bool,
     /// Named agent profiles that run every complex task together (`/pair`
     /// without names uses them too). The first one makes the changes; the
     /// others only read and review. Empty = off: a pair costs about twice.
@@ -238,6 +240,7 @@ impl Default for Settings {
             auto_read: true,
             suggest: true,
             feedback: true,
+            adaptive_routing: false,
             pair: Vec::new(),
             auto_team: true,
         }

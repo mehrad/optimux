@@ -180,6 +180,7 @@ pub struct TaskRow {
     pub conductor_error: Option<String>,
     pub escalation_reason: Option<String>,
     pub outcome: String,
+    pub adaptive_rule: Option<String>,
 }
 
 fn finish_task(
@@ -192,7 +193,7 @@ fn finish_task(
     store.conn().execute(
         "UPDATE tasks SET tier = ?2, model = ?3, conductor_model = ?4, conductor_tier = ?5, conductor_error = ?6,
             escalated = ?7, escalation_reason = ?8, outcome = ?9, steps = ?10, calls = ?11, cost = ?12,
-            calls_without_cost = ?13, duration_ms = ?14 WHERE id = ?1",
+            calls_without_cost = ?13, duration_ms = ?14, adaptive_rule = ?15 WHERE id = ?1",
         params![
             id,
             row.tier,
@@ -208,6 +209,7 @@ fn finish_task(
             tally.cost,
             tally.calls_without_cost,
             ms as i64,
+            row.adaptive_rule,
         ],
     )?;
     Ok(())
@@ -264,7 +266,7 @@ async fn resolve_tier(
     if off && let Some(t) = session.tier {
         return Ok((t, false, Team::Solo)); // Conductor off: only escalation changes the tier
     }
-    let tier = match (d.tier, session.tier) {
+    let mut tier = match (d.tier, session.tier) {
         (Tier::Complex, prev) => {
             if prev == Some(Tier::Simple) {
                 ui.event(Event::Note(
@@ -283,6 +285,29 @@ async fn resolve_tier(
         }
         (Tier::Simple, _) => Tier::Simple,
     };
+    if ctx.config.settings.adaptive_routing
+        && !chat
+        && !off
+        && d.note.is_empty()
+        && team == Team::Solo
+        && tier == d.tier
+        && ctx.config.settings.pair.is_empty()
+        && !ctx.tools.read_only
+        && ctx.cooldowns.is_available(model_of(routing, tier.other()))
+        && let Ok(advice) =
+            crate::quality::recommendations(store, ctx.config, ctx.project_key, store::now())
+        && let Some(pick) = advice
+            .iter()
+            .find(|item| item.tier == tier && item.use_case == crate::quality::use_case(prompt))
+    {
+        ui.event(Event::Announcement(format!(
+            "Routing · {} for {} ({} helpful of {} sampled ratings, compared with {} of {} for {}).",
+            pick.candidate, pick.use_case, pick.candidate_positive, pick.candidate_total,
+            pick.original_positive, pick.original_total, pick.original,
+        )));
+        row.adaptive_rule = Some(crate::quality::ADAPTIVE_RULE.into());
+        tier = tier.other();
+    }
     session.tier = Some(tier);
     Ok((tier, chat, team))
 }

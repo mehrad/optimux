@@ -1418,9 +1418,9 @@ pub async fn run(app: &mut App) -> Result<()> {
             }
             "/report" => {
                 let opts = crate::report_cmd::Opts {
-                    project: arg == "project",
+                    project: arg.split_whitespace().any(|word| word == "project"),
                     bench: arg == "bench",
-                    quality: arg == "quality",
+                    quality: arg.split_whitespace().any(|word| word == "quality"),
                     ..Default::default()
                 };
                 if let Err(e) = crate::report_cmd::run(app, &opts) {

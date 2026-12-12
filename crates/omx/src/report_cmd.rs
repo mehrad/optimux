@@ -39,7 +39,7 @@ pub fn run(app: &App, o: &Opts) -> Result<()> {
     let r = report::build(&app.store, &config, project, o.days, now)?;
     if o.json {
         let json = if o.quality {
-            serde_json::json!({ "days": r.days, "quality": r.quality })
+            serde_json::json!({ "days": r.days, "quality": r.quality, "recommendations": r.recommendations })
         } else {
             serde_json::to_value(&r)?
         };
@@ -65,6 +65,14 @@ pub fn run(app: &App, o: &Opts) -> Result<()> {
         out.extend(bench_section(app, &r, width, &pal)?);
     }
     out.extend(quality_lines(&r.quality));
+    for recommendation in &r.recommendations {
+        out.push(format!(
+            "  {} · {} may help more than {} ({}/{} vs {}/{} sampled in the last 90 days in this project).",
+            recommendation.use_case, recommendation.candidate, recommendation.original,
+            recommendation.candidate_positive, recommendation.candidate_total,
+            recommendation.original_positive, recommendation.original_total,
+        ));
+    }
     for l in out {
         println!("{}", l.trim_end());
     }
