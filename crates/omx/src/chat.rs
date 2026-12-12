@@ -55,7 +55,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         name: "/init models",
         args: "",
-        what: "choose ChatGPT via Codex, API key models or local Ollama",
+        what: "choose API-key providers or local Ollama models",
     },
     Command {
         name: "/router setup",
@@ -667,12 +667,6 @@ fn savings_line(
             )
         })
     } else if s.not_measured_calls > 0 {
-        if omx_core::pricing::is_subscription(&config.routing.complex) {
-            return Some(
-                "The Complex model uses ChatGPT plan allowance. API-price savings are unavailable."
-                    .into(),
-            );
-        }
         Some(format!(
             "Savings aren't measured: {} has no known price. Set input_cost_per_mtok and \
              output_cost_per_mtok for it in {}.",
@@ -859,10 +853,9 @@ fn runtime(
 ) -> (Arc<dyn Provider>, SecretMask, Vec<(String, String)>) {
     let secret_keys = app.loaded.config.secret_env_keys();
     (
-        Arc::new(crate::codex::ChatProvider {
-            api: omx_core::llm::genai_provider::GenaiProvider::from_loaded(&app.loaded),
-            omx_home: app.loaded.paths.home.clone(),
-        }),
+        Arc::new(omx_core::llm::genai_provider::GenaiProvider::from_loaded(
+            &app.loaded,
+        )),
         SecretMask::from_env(&app.loaded.secrets),
         bash::command_env(&config.settings, &secret_keys, std::env::vars()),
     )
@@ -1090,7 +1083,7 @@ pub async fn run(app: &mut App) -> Result<()> {
         || config.routing.conductor.is_empty()
     {
         anyhow::bail!(
-            "routing isn't complete: run `omx init` to pick the Conductor, Simple and Complex models."
+            "routing isn't complete: review the project routing messages above or run `omx init` to choose models."
         );
     }
     if let Some(w) = crate::github_cmd::startup_warning(app).await {
@@ -1537,6 +1530,9 @@ pub async fn run(app: &mut App) -> Result<()> {
                             "· Automatic model routing restored."
                         };
                         println!("{}", style.dim(note));
+                    }
+                    id if omx_core::config::is_retired_chatgpt_model(id) => {
+                        println!("{}", style.warn(omx_core::config::CHATGPT_LOGIN_REMOVED));
                     }
                     id => {
                         session.model_override = Some(id.to_string());

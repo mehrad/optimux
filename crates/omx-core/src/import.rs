@@ -43,6 +43,12 @@ fn str_of(v: &Value, key: &str) -> String {
 pub fn models_and_routing(src: &Path, config: &mut Config, report: &mut Report) {
     if let Some(Value::Object(models)) = read_json(&src.join("config/models.json")) {
         for (id, d) in models {
+            if crate::config::is_retired_chatgpt_model(&id) {
+                report.skipped.push(format!(
+                    "model {id}: ChatGPT subscription sign-in was removed"
+                ));
+                continue;
+            }
             if config.models.contains_key(&id) {
                 report.skipped.push(format!("model {id}: already in omx"));
                 continue;
@@ -74,6 +80,12 @@ pub fn models_and_routing(src: &Path, config: &mut Config, report: &mut Report) 
                 _ => &mut config.routing.complex,
             };
             if value.is_empty() {
+                continue;
+            }
+            if crate::config::is_retired_chatgpt_model(&value) {
+                report.skipped.push(format!(
+                    "routing.{name}: ChatGPT subscription sign-in was removed"
+                ));
                 continue;
             }
             if slot.is_empty() {

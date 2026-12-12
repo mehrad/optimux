@@ -217,6 +217,9 @@ fn use_preset(app: &mut App, pr: &Preset) -> Result<()> {
 /// Make sure routing is set up, doing it now if needed. Ok(true) when
 /// something was set up.
 pub fn ensure_setup(app: &mut App) -> Result<bool> {
+    if app.retired_chatgpt_routing {
+        bail!(omx_core::config::CHATGPT_LOGIN_REMOVED);
+    }
     if routing_ready(&app.loaded.config) {
         return Ok(false);
     }

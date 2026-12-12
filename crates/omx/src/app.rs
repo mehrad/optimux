@@ -11,12 +11,14 @@ pub struct App {
     pub loaded: Loaded,
     pub store: Store,
     pub project: Project,
+    pub retired_chatgpt_routing: bool,
 }
 
 impl App {
     pub fn open() -> Result<Self> {
         let paths = Paths::default_home();
-        let loaded = Loaded::load(paths.clone())?;
+        let mut loaded = Loaded::load(paths.clone())?;
+        let retired_chatgpt_routing = loaded.config.remove_retired_chatgpt_models();
         let store = Store::open(&paths.db())
             .with_context(|| format!("opening {}", paths.db().display()))?;
         let cwd = std::env::current_dir().context("reading the current folder")?;
@@ -24,6 +26,7 @@ impl App {
             loaded,
             store,
             project: Project::detect(&cwd),
+            retired_chatgpt_routing,
         })
     }
 }

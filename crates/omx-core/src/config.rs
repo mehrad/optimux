@@ -295,6 +295,12 @@ struct ProjectRouting {
     complex: Option<String>,
 }
 
+pub const CHATGPT_LOGIN_REMOVED: &str = "ChatGPT subscription sign-in has been removed from OMX. Run `omx init` to choose an API-key provider or local Ollama model.";
+
+pub fn is_retired_chatgpt_model(model: &str) -> bool {
+    model.trim().starts_with("codex/")
+}
+
 impl Config {
     /// Read the config file; a missing file is the default config.
     pub fn load(path: &Path) -> Result<Self> {
@@ -316,9 +322,60 @@ impl Config {
 
     pub fn save(&self, path: &Path) -> Result<()> {
         self.validate()?;
+        if self.models.keys().any(|id| is_retired_chatgpt_model(id)) {
+            return Err(Error::Invalid(CHATGPT_LOGIN_REMOVED.into()));
+        }
         let text = toml::to_string_pretty(self).map_err(|e| Error::Other(e.to_string()))?;
         paths::write_atomic(path, &text)?;
         Ok(())
+    }
+
+    /// Disable retired subscriptions before selecting models, without editing the
+    /// on-disk config. Returns true when the user must review their routing.
+    pub fn remove_retired_chatgpt_models(&mut self) -> bool {
+        let mut changed = false;
+        for (role, model) in [
+            ("conductor", &mut self.routing.conductor),
+            ("simple", &mut self.routing.simple),
+            ("complex", &mut self.routing.complex),
+        ] {
+            if is_retired_chatgpt_model(model) {
+                model.clear();
+                self.groups.remove(role);
+                if role == "complex" {
+                    self.settings.pair.clear();
+                }
+                changed = true;
+            }
+        }
+
+        self.models.retain(|id, _| !is_retired_chatgpt_model(id));
+        self.agents
+            .retain(|_, profile| !is_retired_chatgpt_model(&profile.model));
+        self.groups.retain(|_, group| match group {
+            ModelGroup::Backups { models } => {
+                let count = models.len();
+                models.retain(|id| !is_retired_chatgpt_model(id));
+                changed |= models.len() != count;
+                !models.is_empty()
+            }
+            ModelGroup::Team { agents } => {
+                // Ask the user to choose a new team. Never promote a reviewer.
+                let available = agents.iter().all(|name| self.agents.contains_key(name));
+                changed |= !available;
+                available
+            }
+        });
+        if self
+            .settings
+            .pair
+            .iter()
+            .any(|name| !self.agents.contains_key(name))
+        {
+            self.settings.pair.clear();
+            changed = true;
+        }
+        changed
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -431,7 +488,7 @@ impl Config {
             for id in ids {
                 if seen.contains(&id)
                     || !self.models.contains_key(id)
-                    || (role != "complex" && id.starts_with("codex/"))
+                    || (role != "complex" && is_retired_chatgpt_model(id))
                 {
                     return Err(invalid(&format!(
                         "duplicate, unknown or unsupported model '{id}'"
@@ -644,7 +701,16 @@ impl Config {
             ("complex", file.routing.complex, &mut out.routing.complex),
         ] {
             let Some(v) = value else { continue };
-            if (role == "conductor" && v == CONDUCTOR_OFF) || self.models.contains_key(&v) {
+            if is_retired_chatgpt_model(&v) {
+                slot.clear();
+                out.groups.remove(role);
+                if role == "complex" {
+                    out.settings.pair.clear();
+                }
+                ignored.push(format!(
+                    "routing.{role}: ChatGPT subscription sign-in was removed. Choose a replacement in the project config."
+                ));
+            } else if (role == "conductor" && v == CONDUCTOR_OFF) || self.models.contains_key(&v) {
                 if *slot != v {
                     if out.groups.remove(role).is_some()
                         || (role == "complex" && !out.settings.pair.is_empty())
@@ -1126,6 +1192,52 @@ output_cost_per_mtok = 15.0
         ] {
             assert!(Config::parse(&format!("{SAMPLE}\n{bad}")).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn removing_retired_chatgpt_models_keeps_other_backups_and_disables_affected_teams() {
+        let mut config = Config::parse(SAMPLE).unwrap();
+        let retired = "codex/old";
+        config.models.insert(retired.into(), ModelConfig::default());
+        config.agents.insert(
+            "retired".into(),
+            AgentProfile {
+                model: retired.into(),
+                ..Default::default()
+            },
+        );
+        config.agents.insert(
+            "writer".into(),
+            AgentProfile {
+                model: config.routing.complex.clone(),
+                ..Default::default()
+            },
+        );
+        config.groups.insert(
+            "complex".into(),
+            ModelGroup::Team {
+                agents: vec!["writer".into(), "retired".into()],
+            },
+        );
+        let remains = config.routing.complex.clone();
+        config.groups.insert(
+            "simple".into(),
+            ModelGroup::Backups {
+                models: vec![remains.clone()],
+            },
+        );
+        config.routing.conductor = retired.into();
+        config.validate().unwrap();
+
+        assert!(config.remove_retired_chatgpt_models());
+        assert!(config.routing.conductor.is_empty());
+        assert_eq!(config.routing.complex, remains);
+        assert!(!config.models.contains_key(retired));
+        assert!(!config.agents.contains_key("retired"));
+        assert!(config.team("complex").is_empty());
+        assert_eq!(config.backups("simple"), &[remains]);
+        config.validate().unwrap();
+        assert!(!config.remove_retired_chatgpt_models());
     }
 
     #[test]

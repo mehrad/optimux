@@ -429,11 +429,7 @@ impl Hub {
             row.push_str(&format!(
                 " · {} calls · {} · {}",
                 a.steps,
-                if omx_core::pricing::is_subscription(&a.model) {
-                    "plan allowance".into()
-                } else {
-                    format!("${:.4}{}", a.cost, if a.unpriced { "+" } else { "" })
-                },
+                format_args!("${:.4}{}", a.cost, if a.unpriced { "+" } else { "" }),
                 took(a.elapsed()),
             ));
             let spin = SPINNER[(frame as usize + a.id as usize) % SPINNER.len()];

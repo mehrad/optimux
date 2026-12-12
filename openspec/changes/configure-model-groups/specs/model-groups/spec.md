@@ -6,7 +6,7 @@ The setup wizard and chat router commands SHALL edit the ordered models for each
 
 #### Scenario: Save a Complex team
 
-- **WHEN** the user selects ChatGPT via Codex and Anthropic for Complex work, chooses Work together, and saves
+- **WHEN** the user selects Ollama and Anthropic for Complex work, chooses Work together, and saves
 - **THEN** OMX SHALL show the writer and read-only reviewer at startup and in the router summary
 
 #### Scenario: Cancel a change

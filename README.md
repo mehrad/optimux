@@ -50,11 +50,9 @@ At a terminal this starts with omx's fish, drawn in color. With scripted input (
 
 Run `omx init`, `/init models` or `/router setup` to configure the roles. Open `/router complex` to edit just Complex. Add models, change their order and choose **Ordered backups** or **Work together**. The Conductor uses ordered backups only. Set `OMX_NO_BROWSER=1` to never open a browser (omx doesn't over SSH either).
 
-### ChatGPT via Codex
+### Upgrading from ChatGPT subscription sign-in
 
-Open `/init models` in chat, or run `omx init` at a terminal. You can choose **ChatGPT via Codex** for Complex work, with an installed Ollama model for Simple and optionally the Conductor. This uses the ChatGPT subscription allowance of the account you sign in with through Codex. The Codex CLI must already be available. OMX can also find the CLI bundled with ChatGPT on macOS.
-
-The connection keeps a separate Codex profile under your OMX data directory. OMX runs approved tools itself. Codex uses isolated, read-only turns to return an answer or a proposed action. Usage counts are recorded separately from API dollar estimates.
+OMX has removed the earlier ChatGPT subscription integration. If an existing role or team used it, run `omx init` and choose a replacement. Use an OpenAI API key for OpenAI models, or select another provider or local Ollama. API usage is billed separately from ChatGPT subscriptions. If a project's `.omx/config.toml` still names a retired `codex/…` model, update that assignment as well. Historical usage stays in the local database.
 
 ### Commands
 
@@ -220,7 +218,7 @@ A project can have its own `.omx/config.toml`, which may set only `[routing]`, t
 
 **Model groups.** Startup lists each role with its primary model and backups, or a writer and read-only reviewers. While the Conductor is waiting for a model, the terminal shows its name and elapsed time. Ordered backups run only after a failure. OMX asks before starting a paid backup and stops automatic executor failover once the model has started work. A team sends the task to each selected provider, with their usual API charges or plan usage. Teams need an interactive terminal and background agents enabled.
 
-To use Astra and Claude together, open `/router complex`, select both models and choose **Work together**. The first model writes and the others review. Use the same editor to change the order. `/mode teams off` disables teams chosen by the Conductor. A team you saved for a role still runs for that role.
+To use two models together, open `/router complex`, select both models and choose **Work together**. The first model writes and the others review. Use the same editor to change the order. `/mode teams off` disables teams chosen by the Conductor. A team you saved for a role still runs for that role.
 
 **Pairs.** `/pair claude gpt <task>` starts agent #n on `claude` and #n+1 on `gpt`, without asking the Conductor. The first one makes the changes. The others are reviewers: they get only the shell, and only commands that read (`ls`, `cat`, `grep`, `git diff`…) inside the project run; anything else is refused without asking you. Each reports when it's done; `/compare n n+1` shows both reports. The panel and `/agents` show them as `complex·claude` and `complex·gpt`, and `/usage` splits the cost by model.
 

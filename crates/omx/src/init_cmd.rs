@@ -12,6 +12,11 @@ use crate::app::App;
 use crate::setup::{CLAUDE_TERMS_NOTE, PRESETS, Prompter, apply_models};
 
 pub fn run(app: &mut App) -> Result<()> {
+    if app.retired_chatgpt_routing {
+        println!(
+            "ChatGPT subscription sign-in has been removed. Review your saved routing and choose replacement models."
+        );
+    }
     if crate::wizard::available() {
         crate::banner::print(crate::banner::Colors::detect());
         return crate::wizard::run(app);
@@ -75,6 +80,12 @@ pub fn run(app: &mut App) -> Result<()> {
     let complex = p.ask("Complex model", or(&config.routing.complex, &defaults[2]))?;
     if simple.is_empty() || complex.is_empty() || conductor.is_empty() {
         bail!("all three models are needed (the Conductor may be \"off\")");
+    }
+    if [&conductor, &simple, &complex]
+        .into_iter()
+        .any(|id| omx_core::config::is_retired_chatgpt_model(id))
+    {
+        bail!(omx_core::config::CHATGPT_LOGIN_REMOVED);
     }
     apply_models(
         config,

@@ -59,9 +59,9 @@ pub async fn run(app: &mut App, o: Opts) -> Result<()> {
     }
     if models
         .iter()
-        .any(|model| omx_core::pricing::is_subscription(model))
+        .any(|model| omx_core::config::is_retired_chatgpt_model(model))
     {
-        bail!("The routing benchmark requires a Conductor API or local model.");
+        bail!(omx_core::config::CHATGPT_LOGIN_REMOVED);
     }
     let pal = Palette::detect();
     let repeat = o.repeat.max(1);
