@@ -107,6 +107,10 @@ When you send a task, the chat names the agent that took it (`Agent #2 (complex,
 
 With scripted input, or with `background_agents = false` under `[settings]`, every request runs in the chat, one at a time, as before.
 
+#### OpenSpec
+
+In an OpenSpec project, ask OMX to propose a feature, break down requirements, apply an active change, verify it or archive it. OMX can choose the workflow from the current request and announces what it selected. You can also use `/spec new <description>` or `/spec plan|apply|verify|archive [change]`. The agent refreshes the OpenSpec change before acting. Spec files and code changes use the normal approval policy.
+
 #### Answer feedback
 
 OMX can ask whether an answer solved your task. Reply with `/rate up`, `/rate down`, or `/rate skip`. For a background agent, include its number, for example `/rate #2 down incomplete`. Feedback stays in the local database. Use `/report quality` or `omx report --quality --project --json` to see counts by use case and model. The routing benchmark still scores the Conductor against labelled prompts. Set `feedback = false` under `[settings]` to turn off invitations.

@@ -126,6 +126,7 @@ pub async fn run_turn(
     let specs: Vec<_> = tools::specs()
         .into_iter()
         .filter(|s| allowed.is_none_or(|a| a.contains(&s.name)))
+        .filter(|s| s.name != tools::OPEN_SPEC || crate::spec::initialized(&ctx.tools.project.root))
         // a reviewer only gets the shell (and it only reads there)
         .filter(|s| !ctx.tools.read_only || s.name == tools::EXECUTE_BASH)
         .collect();

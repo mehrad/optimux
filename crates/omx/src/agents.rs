@@ -313,6 +313,10 @@ impl Hub {
                         shown.push((format!("#{id} ● memory saved ({})", s.as_str()), Tint::Dim));
                         a.log.push(format!("Memory saved ({}).", s.as_str()))
                     }
+                    Event::Announcement(n) => {
+                        a.log.push(n.clone());
+                        shown.push((format!("#{id} {n}"), Tint::Bold));
+                    }
                     Event::Note(n) => {
                         a.flush_text();
                         a.log.push(format!("· {n}"));

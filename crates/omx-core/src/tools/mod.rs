@@ -28,12 +28,14 @@ pub const WRITE_FILE: &str = "write_file";
 pub const EDIT_FILE: &str = "edit_file";
 pub const UPDATE_MEMORY: &str = "update_memory";
 pub const OMX_STATS: &str = "omx_stats";
-pub const KNOWN_TOOLS: [&str; 5] = [
+pub const OPEN_SPEC: &str = "openspec_workflow";
+pub const KNOWN_TOOLS: [&str; 6] = [
     EXECUTE_BASH,
     WRITE_FILE,
     EDIT_FILE,
     UPDATE_MEMORY,
     OMX_STATS,
+    OPEN_SPEC,
 ];
 
 /// The tool definitions sent to the executor models.
@@ -118,6 +120,19 @@ pub fn specs() -> Vec<ToolSpec> {
                 },
             }),
         },
+        ToolSpec {
+            name: OPEN_SPEC.into(),
+            description: "Announce an OpenSpec action and read live project workflow instructions. Always use it before proposing, planning, applying, verifying or archiving an OpenSpec change.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["new", "plan", "apply", "verify", "archive"]},
+                    "change": {"type": "string", "description": "OpenSpec change ID, omit if uniquely implied."},
+                    "artifact": {"type": "string", "description": "Optional artifact ID for plan instructions."}
+                },
+                "required": ["action"]
+            }),
+        },
     ]
 }
 
@@ -167,6 +182,7 @@ pub enum Event {
     MemorySaved(Scope),
     /// A line from omx itself (routing, escalation, warnings).
     Note(String),
+    Announcement(String),
     /// The turn's answer is complete (one per model call that ended in text).
     Done,
 }
@@ -292,6 +308,16 @@ pub async fn dispatch(
             }
         }
         OMX_STATS => omx_stats(env, store, ui, &args),
+        OPEN_SPEC => {
+            crate::spec::inspect(
+                env,
+                ui,
+                arg(&args, "action").unwrap_or(""),
+                arg(&args, "change").unwrap_or(""),
+                arg(&args, "artifact"),
+            )
+            .await
+        }
         UPDATE_MEMORY => save_memory(
             env,
             store,

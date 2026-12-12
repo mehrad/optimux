@@ -139,6 +139,11 @@ pub const COMMANDS: &[Command] = &[
         what: "calls, tokens, cost and savings across all projects",
     },
     Command {
+        name: "/spec",
+        args: "new|plan|apply|verify|archive [change]",
+        what: "run an OpenSpec workflow",
+    },
+    Command {
         name: "/rate",
         args: "[#agent] up|down|skip|clear",
         what: "record optional local feedback about an answer",
@@ -499,6 +504,7 @@ impl Ui for TerminalUi {
                     .dim(&format!("Memory saved ({}).", scope.as_str()));
                 self.line(&s);
             }
+            Event::Announcement(n) => self.line(&self.style.bold(&n)),
             Event::Note(n) => {
                 let s = self.style.dim(&format!("· {n}"));
                 self.line(&s);
@@ -1155,7 +1161,7 @@ pub async fn run(app: &mut App) -> Result<()> {
         if tty && !line.trim().is_empty() && history.last() != Some(&line) {
             history.push(line.clone());
         }
-        let line = line.trim().to_string();
+        let mut line = line.trim().to_string();
         if line.is_empty() {
             continue;
         }
@@ -1369,6 +1375,21 @@ pub async fn run(app: &mut App) -> Result<()> {
             "/usage" => {
                 crate::usage_cmd::run(app, arg == "project")?;
                 continue;
+            }
+            "/spec" => {
+                let (action, target) = arg
+                    .split_once(char::is_whitespace)
+                    .map(|(action, target)| (action, target.trim()))
+                    .unwrap_or((arg, ""));
+                let Some(request) = omx_core::spec::request(action, target) else {
+                    println!("{}", style.warn("Use /spec new <description> or /spec plan|apply|verify|archive [change]."));
+                    continue;
+                };
+                if !omx_core::spec::initialized(&project.root) {
+                    println!("{}", style.warn("OpenSpec is not configured here. Run openspec init or ask for a draft in chat."));
+                    continue;
+                }
+                line = request;
             }
             "/rate" => {
                 hub.drain();

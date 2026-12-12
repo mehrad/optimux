@@ -25,6 +25,7 @@ pub mod quality;
 pub mod report;
 pub mod router;
 pub mod security;
+pub mod spec;
 pub mod store;
 pub mod suggest;
 pub mod team;
