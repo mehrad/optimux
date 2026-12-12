@@ -66,6 +66,10 @@ pub trait Live {
     /// The user's answer to [`Live::prompt`].
     fn answer(&mut self, text: &str);
     fn status(&mut self) -> Status;
+    /// A next message to offer in the empty input (Tab takes it).
+    fn suggestion(&self) -> Option<String> {
+        None
+    }
 }
 
 /// What is drawn around the input in one frame.
@@ -133,6 +137,8 @@ pub struct State<'a> {
     ctrl_c: Option<Instant>,
     /// The input answers a question; what was typed before waits here.
     answering: Option<(Vec<char>, usize)>,
+    /// The suggested next message, shown while the input is empty.
+    hint: Option<String>,
 }
 
 impl<'a> State<'a> {
@@ -148,6 +154,7 @@ impl<'a> State<'a> {
             draft: Vec::new(),
             ctrl_c: None,
             answering: None,
+            hint: None,
         }
     }
 
@@ -352,6 +359,12 @@ impl<'a> State<'a> {
                 }
                 return Action::Submit(text);
             }
+            KeyCode::Tab | KeyCode::Right if self.buf.is_empty() && menu.is_empty() => {
+                let Some(h) = self.hint.clone() else {
+                    return Action::Nothing;
+                };
+                self.set_text(h.chars().collect());
+            }
             KeyCode::Tab => {
                 let Some(c) = menu.get(self.sel) else {
                     return Action::Nothing;
@@ -482,8 +495,16 @@ impl<'a> State<'a> {
                 }
             }
             if self.buf.is_empty() {
-                let hint = asking.map_or(PLACEHOLDER, |q| q.placeholder.as_str());
-                line.push_str(&p.tint(Tint::Dim, &fit(hint, max - 2)));
+                let room = max - 2;
+                match (asking, &self.hint) {
+                    (Some(q), _) => line.push_str(&p.tint(Tint::Dim, &fit(&q.placeholder, room))),
+                    (None, Some(h)) => {
+                        let tab = " · Tab";
+                        let text = fit(h, room.saturating_sub(tab.width()));
+                        line.push_str(&p.tint(Tint::Dim, &format!("{text}{tab}")));
+                    }
+                    (None, None) => line.push_str(&p.tint(Tint::Dim, &fit(PLACEHOLDER, room))),
+                }
             }
             lines.push(line);
         }
@@ -739,6 +760,7 @@ pub fn read(state: &mut State, live: &mut dyn Live) -> std::io::Result<Input> {
             Some(_) if state.answering.is_none() => {}
             _ => state.end_answer(),
         }
+        state.hint = live.suggestion();
         *view = View {
             status: live.status(),
             panel: live.panel(ticks),
@@ -1021,6 +1043,30 @@ mod tests {
         assert_eq!(at, (1, 6));
         s.apply(key(KeyCode::Home));
         assert_eq!(s.rows(12).1, (0, 2));
+    }
+
+    #[test]
+    fn a_suggestion_shows_in_the_empty_input_and_tab_takes_it() {
+        let mut s = State::new(CMDS, &[]);
+        s.hint = Some("Run the tests to check the fix".into());
+        let (lines, ..) = s.frame(80, &View::default(), Colors::None);
+        assert_eq!(lines[1], "> Run the tests to check the fix · Tab");
+        s.apply(key(KeyCode::Tab));
+        assert_eq!(s.text(), "Run the tests to check the fix");
+        assert_eq!(s.cur, s.buf.len());
+        // typed text hides it; → moves the cursor as usual
+        s.set_text(Vec::new());
+        typed(&mut s, "x");
+        s.apply(key(KeyCode::Right));
+        assert_eq!(s.text(), "x");
+        // → on the empty line takes it too; the / menu keeps Tab
+        s.set_text(Vec::new());
+        s.apply(key(KeyCode::Right));
+        assert_eq!(s.text(), "Run the tests to check the fix");
+        s.set_text(Vec::new());
+        typed(&mut s, "/he");
+        s.apply(key(KeyCode::Tab));
+        assert_eq!(s.text(), "/help");
     }
 
     #[test]

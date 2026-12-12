@@ -98,6 +98,7 @@ When you send a task, the chat names the agent that took it (`Agent #2 (complex,
 - **Questions:** an agent that needs your OK waits for you. Its command or diff shows above the input, which becomes the answer row: `y` to allow, `a` to allow it and the rest of that agent's task (the hard limits still ask), `n` to refuse, or `n <why>` to refuse and tell it why. Esc puts the question aside, and Enter on an empty line brings it back. A question takes the input only when you aren't typing, and anything that isn't an answer is sent as a normal message, so a message typed just as a question appears never becomes an answer.
 - **Reports:** when an agent finishes, its report prints in a frame under a line with its tier, outcome, steps, cost and time. Its Markdown is drawn: headings, bullets, code blocks, and tables with box lines.
 - **Leaving:** if agents are still at work, Ctrl-D and `/exit` ask before stopping them.
+- **Next prompt:** after each answer and each agent report, the Simple model reads the end of the chat and the reports and suggests a next message of at most 20 words. It shows in grey in the empty input; Tab or → fills it in for you to edit or send, and typing anything else ignores it. It is one short call per turn, counted as overhead like routing. Turn it off with `suggest = false` under `[settings]`.
 
 With scripted input, or with `background_agents = false` under `[settings]`, every request runs in the chat, one at a time, as before.
 
@@ -157,6 +158,7 @@ max_steps_complex = 25
 confirm_auto_escalate = true   # ask before a stuck request moves to Complex
 command_timeout = 120
 background_agents = true       # at a terminal, tasks run as background agents
+suggest = true                 # suggest a next message after each answer (Tab takes it)
 # pair = ["claude", "gpt"]     # every complex task runs on these named agents (about twice the cost; off by default)
 
 # How each tier's agent works (all optional; omx has a default for each)

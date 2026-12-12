@@ -22,6 +22,7 @@ use omx_core::{memory, usage};
 use crate::agents::Hub;
 use crate::app::App;
 use crate::editor::{self, Command, Live, Prompt, Status, Tint};
+use crate::hint::{HintEnv, Hints};
 
 /// The / commands, for the menu and /help.
 pub const COMMANDS: &[Command] = &[
@@ -663,6 +664,8 @@ struct LiveChat<'a> {
     session: &'a Session,
     started: f64,
     status: Option<Status>,
+    hints: &'a mut Hints,
+    hint_env: &'a HintEnv,
 }
 
 impl Live for LiveChat<'_> {
@@ -671,7 +674,15 @@ impl Live for LiveChat<'_> {
         if changed {
             self.status = None; // the cost may have moved
         }
-        changed
+        if self.hub.take_finished() {
+            // a report is in: what to do about it?
+            self.hints
+                .ask(self.hint_env, &self.session.history, self.hub.roster(None));
+        }
+        self.hints.poll() || changed
+    }
+    fn suggestion(&self) -> Option<String> {
+        self.hints.current().map(str::to_string)
     }
     fn take_output(&mut self) -> Vec<(String, Tint)> {
         self.hub.take_output()
@@ -819,7 +830,18 @@ pub async fn run(app: &mut App) -> Result<()> {
     let mut hub = Hub::new();
     hub.set_root(&project.root.display().to_string());
     let db = app.loaded.paths.db();
+    let mut hints = Hints::default();
     loop {
+        // the setup of this turn (the models and session can change)
+        let hint_env = HintEnv {
+            provider: provider.clone(),
+            cooldowns: cooldowns.clone(),
+            config: config.clone(),
+            mask: mask.clone(),
+            db: db.clone(),
+            session_id: session.id.clone(),
+            project_key: project.key.clone(),
+        };
         let mut read = None;
         if editor_on {
             ui.newline();
@@ -832,6 +854,8 @@ pub async fn run(app: &mut App) -> Result<()> {
                 session: &session,
                 started,
                 status: None,
+                hints: &mut hints,
+                hint_env: &hint_env,
             };
             let got = tokio::task::block_in_place(|| editor::read(&mut state, &mut live));
             match got {
@@ -1090,6 +1114,7 @@ pub async fn run(app: &mut App) -> Result<()> {
             }
             "/new" => {
                 session.reset(tiers::new_id("s"));
+                hints.clear();
                 println!("{}", style.dim("· New chat started."));
                 continue;
             }
@@ -1228,6 +1253,8 @@ pub async fn run(app: &mut App) -> Result<()> {
             }
             _ => {}
         }
+        // a message: the suggestion was taken or passed over
+        hints.clear();
         let sid = session.id.clone();
         let ctx = Ctx {
             provider: provider.as_ref() as &dyn Provider,
@@ -1252,6 +1279,8 @@ pub async fn run(app: &mut App) -> Result<()> {
             if let Err(e) = tiers::handle(&ctx, &mut app.store, &mut ui, &mut session, &line).await
             {
                 println!("{}", style.red(&format!("Error: {e}")));
+            } else if editor_on {
+                hints.ask(&hint_env, &session.history, hub.roster(None));
             }
             continue;
         }
@@ -1292,6 +1321,8 @@ pub async fn run(app: &mut App) -> Result<()> {
                 if let Err(e) = tiers::finish(&ctx, &mut app.store, &mut ui, &mut session, b).await
                 {
                     println!("{}", style.red(&format!("Error: {e}")));
+                } else {
+                    hints.ask(&hint_env, &session.history, hub.roster(None));
                 }
                 continue;
             }
