@@ -169,6 +169,9 @@ pub struct Settings {
     /// go ahead without asking, at every level. Paths outside the project
     /// still ask.
     pub auto_read: bool,
+    /// After each answer and agent report, the Simple model suggests a short
+    /// next message, shown in the empty input (Tab takes it).
+    pub suggest: bool,
     /// Named agent profiles that run every complex task together (`/pair`
     /// without names uses them too). The first one makes the changes; the
     /// others only read and review. Empty = off: a pair costs about twice.
@@ -226,6 +229,7 @@ impl Default for Settings {
             git_email: String::new(),
             background_agents: true,
             auto_read: true,
+            suggest: true,
             pair: Vec::new(),
         }
     }

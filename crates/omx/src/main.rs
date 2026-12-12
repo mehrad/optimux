@@ -8,6 +8,7 @@ mod bench_cmd;
 mod chat;
 mod editor;
 mod github_cmd;
+mod hint;
 mod init_cmd;
 mod memory_cmd;
 mod plot;

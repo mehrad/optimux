@@ -20,8 +20,9 @@ use crate::pricing;
 use crate::store::{self, Store};
 
 pub const NO_PROJECT: &str = "(no project)";
-/// Roles whose reference cost is 0: overhead of routing itself.
-pub const REF_ZERO_ROLES: &[&str] = &["conductor"];
+/// Roles whose reference cost is 0: overhead of routing itself, and of the
+/// next-prompt suggestion.
+pub const REF_ZERO_ROLES: &[&str] = &["conductor", crate::suggest::ROLE];
 /// Roles that aren't work (model tests, routing benchmarks): no reference,
 /// left out of savings.
 pub const REF_SKIP_ROLES: &[&str] = &["test", crate::bench::ROLE];

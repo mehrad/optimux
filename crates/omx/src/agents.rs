@@ -109,6 +109,8 @@ pub struct Hub {
     asked: u64,
     /// The project folder: paths in it are shown relative.
     root: String,
+    /// An agent reported since [`Hub::take_finished`] was last called.
+    finished: bool,
 }
 
 /// Lines of an agent's thinking-out-loud (its plan) shown as it works.
@@ -162,6 +164,7 @@ impl Hub {
             out: Vec::new(),
             asked: 0,
             root: String::new(),
+            finished: false,
         }
     }
 
@@ -357,8 +360,14 @@ impl Hub {
                 let lines = report_lines(a);
                 self.out.extend(lines);
                 self.questions.retain(|q| q.id != id);
+                self.finished = true;
             }
         }
+    }
+
+    /// Whether an agent reported since the last call.
+    pub fn take_finished(&mut self) -> bool {
+        std::mem::take(&mut self.finished)
     }
 
     /// Lines to print above the input, once.
@@ -1038,6 +1047,9 @@ mod tests {
         assert!(roster.contains("Report: Fixed the tests. All pass."));
         assert!(h.agent_work(3).contains("#1 simple"));
         assert!(!h.agent_work(1).contains("- #1 "));
+        // the chat asks for a next-prompt suggestion once per report
+        assert!(h.take_finished());
+        assert!(!h.take_finished());
     }
 
     #[test]
