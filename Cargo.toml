@@ -7,3 +7,8 @@ version = "0.18.0"
 edition = "2024"
 license = "AGPL-3.0-only"
 repository = "https://github.com/mehrad/optimux"
+
+# Smaller development builds: no debug info in `target/debug` (it was most
+# of the cache's size). Crash backtraces still name functions, just no lines.
+[profile.dev]
+debug = 0
