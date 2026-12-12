@@ -141,6 +141,15 @@ pub struct Routing {
 }
 
 impl Routing {
+    pub fn primary(&self, role: &str) -> Option<&str> {
+        match role {
+            "conductor" => Some(&self.conductor),
+            "simple" => Some(&self.simple),
+            "complex" => Some(&self.complex),
+            _ => None,
+        }
+    }
+
     pub fn conductor_off(&self) -> bool {
         self.conductor.is_empty() || self.conductor == CONDUCTOR_OFF
     }
@@ -247,11 +256,21 @@ impl Default for Settings {
     }
 }
 
+/// Additional models for a personal routing role.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ModelGroup {
+    Backups { models: Vec<String> },
+    Team { agents: Vec<String> },
+}
+
 /// `~/.omx/config.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub routing: Routing,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub groups: BTreeMap<String, ModelGroup>,
     pub settings: Settings,
     pub models: BTreeMap<String, ModelConfig>,
     /// Agent profiles per tier, and named agents for `/pair`.
@@ -370,7 +389,91 @@ impl Config {
         }
         self.pair_profiles(&self.settings.pair)
             .map_err(|e| Error::Invalid(format!("settings.pair: {e}")))?;
+        for (role, group) in &self.groups {
+            let invalid = |reason: &str| Error::Invalid(format!("groups.{role}: {reason}"));
+            let primary = self
+                .routing
+                .primary(role)
+                .ok_or_else(|| invalid("unknown role"))?;
+            if primary.is_empty() || primary == CONDUCTOR_OFF {
+                return Err(invalid("choose an active primary model"));
+            }
+            if role == "complex" && !s.pair.is_empty() {
+                return Err(invalid("configure a Complex group or settings.pair"));
+            }
+            let ids = match group {
+                ModelGroup::Backups { models } => {
+                    if role == "conductor" && models.len() > 3 {
+                        return Err(invalid("choose up to three backups to bound routing time"));
+                    }
+                    if models.is_empty() {
+                        return Err(invalid("choose at least one backup model"));
+                    }
+                    models.iter().map(String::as_str).collect::<Vec<_>>()
+                }
+                ModelGroup::Team { agents } => {
+                    if role == "conductor" || agents.len() < 2 {
+                        return Err(invalid(
+                            "teams require an executor role and at least two agents",
+                        ));
+                    }
+                    let profiles = self.pair_profiles(agents)?;
+                    if profiles[0].1 != primary {
+                        return Err(invalid("the first agent must use the primary model"));
+                    }
+                    agents[1..]
+                        .iter()
+                        .map(|name| self.agents[name].model.as_str())
+                        .collect()
+                }
+            };
+            let mut seen = vec![primary];
+            for id in ids {
+                if seen.contains(&id)
+                    || !self.models.contains_key(id)
+                    || (role != "complex" && id.starts_with("codex/"))
+                {
+                    return Err(invalid(&format!(
+                        "duplicate, unknown or unsupported model '{id}'"
+                    )));
+                }
+                seen.push(id);
+            }
+        }
         Ok(())
+    }
+
+    pub(crate) fn inherit_agent_profile(&mut self, name: &str, tier: &str) {
+        let base = self.agents.get(tier).cloned().unwrap_or_default();
+        let max_steps = self.max_steps(tier);
+        let agent = self.agents.entry(name.into()).or_default();
+        if tier == "simple" {
+            agent.max_steps = agent.max_steps.or(Some(max_steps));
+            agent.tools = agent.tools.take().or(base.tools);
+            agent.plan_first = agent.plan_first.or(base.plan_first).or(Some(false));
+            if agent.instructions.is_empty() {
+                agent.instructions = if base.instructions.is_empty() {
+                    SIMPLE_AGENT.into()
+                } else {
+                    base.instructions
+                };
+            }
+        }
+    }
+
+    pub fn backups(&self, role: &str) -> &[String] {
+        match self.groups.get(role) {
+            Some(ModelGroup::Backups { models }) => models,
+            _ => &[],
+        }
+    }
+
+    pub fn team(&self, role: &str) -> &[String] {
+        match self.groups.get(role) {
+            Some(ModelGroup::Team { agents }) => agents,
+            _ if role == "complex" => &self.settings.pair,
+            _ => &[],
+        }
     }
 
     /// The named agents that have a model, in name order.
@@ -542,6 +645,18 @@ impl Config {
         ] {
             let Some(v) = value else { continue };
             if (role == "conductor" && v == CONDUCTOR_OFF) || self.models.contains_key(&v) {
+                if *slot != v {
+                    if out.groups.remove(role).is_some()
+                        || (role == "complex" && !out.settings.pair.is_empty())
+                    {
+                        ignored.push(format!(
+                            "{role} group is inactive because this project selects {v}"
+                        ));
+                    }
+                    if role == "complex" {
+                        out.settings.pair.clear();
+                    }
+                }
                 *slot = v;
             } else {
                 ignored.push(format!("routing.{role}: '{v}' is not a configured model"));
@@ -615,7 +730,7 @@ fn check_agent(tier: &str, p: &AgentProfile) -> Result<()> {
 }
 
 /// A named agent's name: short, and safe in `/pair` and the panel.
-fn is_agent_name(name: &str) -> bool {
+pub fn is_agent_name(name: &str) -> bool {
     (1..=20).contains(&name.len())
         && name
             .chars()
@@ -1011,6 +1126,52 @@ output_cost_per_mtok = 15.0
         ] {
             assert!(Config::parse(&format!("{SAMPLE}\n{bad}")).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn team_defaults_and_project_overrides_keep_the_paid_group_personal() {
+        let mut config = Config::parse(SAMPLE).unwrap();
+        let primary = config.routing.simple.clone();
+        let reviewer = config.routing.complex.clone();
+        config.settings.max_steps_simple = 3;
+        for (name, model) in [("writer", primary), ("reviewer", reviewer.clone())] {
+            config.agents.insert(
+                name.into(),
+                AgentProfile {
+                    model,
+                    ..Default::default()
+                },
+            );
+        }
+        config.groups.insert(
+            "simple".into(),
+            ModelGroup::Team {
+                agents: vec!["writer".into(), "reviewer".into()],
+            },
+        );
+        let project = tempfile::tempdir().unwrap();
+        let file = project.path().join("personal.toml");
+        config.save(&file).unwrap();
+        assert_eq!(Config::load(&file).unwrap(), config);
+        config.inherit_agent_profile("reviewer", "simple");
+        assert_eq!(config.max_steps("reviewer"), 3);
+        assert!(
+            config
+                .agent_instructions("reviewer")
+                .starts_with("Work directly")
+        );
+        let dir = project.path().join(".omx");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.toml"),
+            format!("[routing]\nsimple = {reviewer:?}\n"),
+        )
+        .unwrap();
+        let (effective, notes) = config.with_project(project.path()).unwrap();
+        assert!(effective.team("simple").is_empty());
+        assert_eq!(effective.routing.simple, reviewer);
+        assert!(notes.iter().any(|note| note.contains("group is inactive")));
+        assert_eq!(config.team("simple"), ["writer", "reviewer"]);
     }
 
     #[test]

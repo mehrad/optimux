@@ -60,7 +60,12 @@ pub const COMMANDS: &[Command] = &[
     Command {
         name: "/router setup",
         args: "",
-        what: "pick all three models again",
+        what: "configure model groups for all three roles",
+    },
+    Command {
+        name: "/route",
+        args: "[role]",
+        what: "show or edit routing (alias for /router)",
     },
     Command {
         name: "/conductor",
@@ -197,16 +202,15 @@ fn parse_pair(
         rest = tail.trim_start();
     }
     if names.is_empty() {
-        names = config.settings.pair.clone();
+        names = config.team("complex").to_vec();
     }
     if names.is_empty() {
         return Err(if named.is_empty() {
-            "No named agents yet. Add two to ~/.omx/config.toml, e.g. [agents.claude] with model = \"<model id>\", \
-             then /pair claude gpt <task>."
+            "No named agents yet. Open /router complex, add two models and choose Work together."
                 .to_string()
         } else {
             format!(
-                "Name the agents: /pair {} <task> (named agents: {}), or set settings.pair.",
+                "Name the agents: /pair {} <task> (named agents: {}), or choose a default team in /router complex.",
                 named.iter().take(2).copied().collect::<Vec<_>>().join(" "),
                 named.join(", ")
             )
@@ -331,7 +335,7 @@ fn team_headline(kind: &Kind, why: Why, n: usize) -> String {
                     .to_string()
             }
             Why::Setting => {
-                "◆ Team: a pair (settings.pair) takes this complex task: one changes, the others review."
+                "◆ Team: your configured models take this task. One writes and the others review."
                     .to_string()
             }
             Why::Asked => {
@@ -377,6 +381,7 @@ pub struct TerminalUi {
     mid_line: bool,
     in_reasoning: bool,
     has_answer: bool,
+    routing_frame: Option<usize>,
 }
 
 impl TerminalUi {
@@ -388,6 +393,38 @@ impl TerminalUi {
             mid_line: false,
             in_reasoning: false,
             has_answer: false,
+            routing_frame: None,
+        }
+    }
+
+    fn show_routing(&mut self, model: &str, elapsed_ms: u64) {
+        if !std::io::stdout().is_terminal() {
+            return;
+        }
+        self.newline();
+        let frames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+        let frame = self.routing_frame.map_or(0, |n| (n + 1) % frames.len());
+        self.routing_frame = Some(frame);
+        let time = format!("{}.{:01}s", elapsed_ms / 1000, elapsed_ms % 1000 / 100);
+        let width = crate::plot::term_width().saturating_sub(1);
+        let label = format!("{} Conductor · Routing request · {time}", frames[frame]);
+        let remaining = width.saturating_sub(label.chars().count() + 3);
+        let line = if remaining > 4 {
+            format!(
+                "{label} · {}",
+                crate::render::short(short_model(model), remaining)
+            )
+        } else {
+            crate::render::short(&label, width)
+        };
+        print!("\r\x1b[2K{line}");
+        let _ = std::io::stdout().flush();
+    }
+
+    fn clear_routing(&mut self) {
+        if self.routing_frame.take().is_some() {
+            print!("\r\x1b[2K");
+            let _ = std::io::stdout().flush();
         }
     }
 
@@ -442,6 +479,12 @@ impl TerminalUi {
     }
 }
 
+impl Drop for TerminalUi {
+    fn drop(&mut self) {
+        self.clear_routing();
+    }
+}
+
 #[async_trait]
 impl Ui for TerminalUi {
     fn event(&mut self, e: Event) {
@@ -465,6 +508,8 @@ impl Ui for TerminalUi {
                 self.mid_line = !t.ends_with('\n');
                 let _ = std::io::stdout().flush();
             }
+            Event::RoutingProgress { model, elapsed_ms } => self.show_routing(&model, elapsed_ms),
+            Event::RoutingFinished => self.clear_routing(),
             Event::ToolStarted(_) | Event::ModelStep { .. } => {}
             Event::Command(c) => {
                 let s = self.style.bold(&format!("$ {c}"));
@@ -592,7 +637,7 @@ impl Ui for TerminalUi {
         let s = self.style.warn(&format!("{model}: {why}."));
         self.line(&s);
         self.yes_no(&format!(
-            "Continue this request on {alt}? It costs more. [y/N] "
+            "Continue this request on {alt}? Additional charges may apply. [y/N] "
         ))
     }
 }
@@ -731,16 +776,31 @@ fn status_bar(
             0,
         ),
     ];
-    let model_of = |t: Tier| match t {
-        Tier::Simple => r.simple.as_str(),
-        Tier::Complex => r.complex.as_str(),
+    let model_label = |role: &str| {
+        let team = config.team(role);
+        let extras = if team.is_empty() {
+            config.backups(role).len()
+        } else {
+            team.len().saturating_sub(1)
+        };
+        let primary = team
+            .first()
+            .and_then(|name| config.agents.get(name))
+            .map(|profile| profile.model.as_str())
+            .or_else(|| r.primary(role))
+            .unwrap_or_default();
+        if extras == 0 {
+            short_model(primary).to_string()
+        } else {
+            format!("{} +{extras}", short_model(primary))
+        }
     };
     if let Some(m) = &session.model_override {
         s.push((format!("every message → {}", short_model(m)), Tint::Rust, 0));
     } else if session.pinned {
         let t = session.tier.unwrap_or(Tier::Simple);
         s.push((
-            format!("pinned to {} {}", t.as_str(), short_model(model_of(t))),
+            format!("pinned to {} {}", t.as_str(), model_label(t.as_str())),
             Tint::Rust,
             0,
         ));
@@ -749,7 +809,7 @@ fn status_bar(
             if r.conductor_off() {
                 "conductor off".to_string()
             } else {
-                format!("conductor {}", short_model(&r.conductor))
+                format!("conductor {}", model_label("conductor"))
             },
             Tint::Dim,
             3,
@@ -761,7 +821,7 @@ fn status_bar(
                 (true, Tier::Complex) => Tint::Rust,
             };
             s.push((
-                format!("{} {}", t.as_str(), short_model(model_of(t))),
+                format!("{} {}", t.as_str(), model_label(t.as_str())),
                 lit,
                 0,
             ));
@@ -1046,7 +1106,7 @@ pub async fn run(app: &mut App) -> Result<()> {
     if tty {
         if !fresh {
             crate::banner::print(crate::banner::Colors::detect());
-            for row in crate::wizard::router_rows(app, &config.routing, "  ") {
+            for row in crate::wizard::router_rows(app, &config, "  ") {
                 println!("{row}");
             }
         }
@@ -1083,7 +1143,7 @@ pub async fn run(app: &mut App) -> Result<()> {
         );
         println!(
             "  {}",
-            style.dim("Model setup · /init models · ChatGPT via Codex / API keys / local Ollama")
+            style.dim("Each role supports multiple models · /init models · /router")
         );
     } else {
         println!(
@@ -1488,7 +1548,7 @@ pub async fn run(app: &mut App) -> Result<()> {
                 }
                 continue;
             }
-            "/init" | "/router" | "/conductor" => {
+            "/init" | "/router" | "/route" | "/conductor" => {
                 if cmd == "/init" && !matches!(arg, "" | "models") {
                     println!("{}", style.warn("Use /init models."));
                     continue;
@@ -1504,7 +1564,7 @@ pub async fn run(app: &mut App) -> Result<()> {
                 };
                 let changed = match role {
                     "" | "show" => {
-                        crate::wizard::print_router(app);
+                        crate::wizard::print_router(app, &config);
                         false
                     }
                     "setup" if crate::wizard::available() => {
@@ -1527,10 +1587,7 @@ pub async fn run(app: &mut App) -> Result<()> {
                                 i,
                                 (!model.is_empty()).then_some(model),
                             ) {
-                                Ok(true) => {
-                                    crate::wizard::print_router(app);
-                                    true
-                                }
+                                Ok(true) => true,
                                 Ok(false) => {
                                     println!("{}", style.dim("· Nothing changed."));
                                     false
@@ -1555,6 +1612,7 @@ pub async fn run(app: &mut App) -> Result<()> {
                     let (c, ignored) = app.effective_config()?;
                     config = c;
                     (provider, mask, env) = runtime(app, &config);
+                    crate::wizard::print_router(app, &config);
                     for i in &ignored {
                         println!(
                             "{}",
@@ -1631,7 +1689,21 @@ pub async fn run(app: &mut App) -> Result<()> {
         };
         if !(editor_on && config.settings.background_agents) {
             ui.has_answer = false;
-            match tiers::handle(&ctx, &mut app.store, &mut ui, &mut session, &line).await {
+            let result = async {
+                let Some(begun) = tiers::begin(&ctx, &mut app.store, &mut ui, &mut session, &line).await? else {
+                    return Ok(None);
+                };
+                if !begun.chat && let Some(tier) = begun.tier()
+                    && !config.team(tier.as_str()).is_empty()
+                {
+                    ui.event(Event::Note(format!(
+                        "The {} team needs a terminal with background agents enabled. Running the writer alone.",
+                        tier.as_str()
+                    )));
+                }
+                tiers::finish(&ctx, &mut app.store, &mut ui, &mut session, begun).await.map(Some)
+            }.await;
+            match result {
                 Ok(Some(id)) if ui.has_answer => {
                     if editor_on {
                         offer_rating(app, &config, &style, &id);
@@ -1768,28 +1840,35 @@ pub async fn run(app: &mut App) -> Result<()> {
                     ),
                 }
             }
-            if matches!(kind, Kind::Solo) && begs[0].role() == "complex" {
-                // settings.pair: a complex task runs on the pair (validated on load)
+            if matches!(kind, Kind::Solo)
+                && team != Team::Split
+                && let Some(tier) = begs[0].tier()
+            {
                 let profiles = config
-                    .pair_profiles(&config.settings.pair)
+                    .pair_profiles(config.team(tier.as_str()))
                     .unwrap_or_default();
                 if let Some((first, rest)) = profiles.split_first() {
-                    begs[0].assign(&first.0, &first.1);
+                    begs[0].assign(&first.0, &first.1, tier);
                     for (name, model) in rest {
-                        match tiers::begin_named(&ctx, &mut app.store, &session, &task, name, model)
-                        {
+                        match tiers::begin_named_on(
+                            &ctx,
+                            &mut app.store,
+                            &session,
+                            &task,
+                            name,
+                            model,
+                            tier,
+                        ) {
                             Ok(b) => begs.push(b),
                             Err(e) => println!("{}", style.red(&format!("Error: {e}"))),
                         }
                     }
                     kind = Kind::Pair;
-                    if team != Team::Pair {
-                        why = Why::Setting;
-                    }
-                } else if team == Team::Pair {
-                    // no named agents: the Simple model reviews, read-only
+                    why = Why::Setting;
+                } else if team == Team::Pair && tier == Tier::Complex {
                     match tiers::begin_tier(&ctx, &mut app.store, &session, &task, Tier::Simple) {
-                        Ok(b) => {
+                        Ok(mut b) => {
+                            b.review = true;
                             begs.push(b);
                             kind = Kind::Pair;
                         }
@@ -2015,7 +2094,7 @@ model = "openai/gpt-5.5"
         );
         assert!(!team_headline(&split, Why::Asked, 2).contains("Conductor"));
         assert!(team_headline(&Kind::Pair, Why::Conductor, 2).contains("risky change"));
-        assert!(team_headline(&Kind::Pair, Why::Setting, 2).contains("settings.pair"));
+        assert!(team_headline(&Kind::Pair, Why::Setting, 2).contains("configured models"));
         assert!(team_headline(&Kind::Solo, Why::Asked, 1).is_empty());
         // only a team the Conductor started says how to turn it off
         assert!(team_footer(&[6, 7], Why::Conductor).contains("/compare 6 7"));

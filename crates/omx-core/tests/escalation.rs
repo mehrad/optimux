@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use omx_core::agent::Ctx;
-use omx_core::config::{Config, Routing, Thinking};
-use omx_core::llm::LlmError;
+use omx_core::config::{Config, ModelGroup, Routing, Thinking};
 use omx_core::llm::mock::MockProvider;
+use omx_core::llm::{ChatRequest, Completion, LlmError, Provider, Sink};
 use omx_core::project::Project;
 use omx_core::providers::Cooldowns;
 use omx_core::router::Tier;
@@ -108,7 +108,7 @@ fn world() -> (World, Store) {
     (w, Store::open_in_memory().unwrap())
 }
 
-fn ctx<'a>(w: &'a World, provider: &'a MockProvider, config: &'a Config) -> Ctx<'a> {
+fn ctx<'a>(w: &'a World, provider: &'a dyn Provider, config: &'a Config) -> Ctx<'a> {
     Ctx {
         provider,
         cooldowns: &w.cooldowns,
@@ -608,4 +608,153 @@ async fn no_team_without_the_conductors_word_or_a_usable_plan() {
         .await
         .unwrap_err();
     assert!(why.contains("no independent parts"), "{why}");
+}
+
+struct SlowConductor(MockProvider);
+
+#[async_trait]
+impl Provider for SlowConductor {
+    async fn stream(&self, req: &ChatRequest, sink: Sink<'_>) -> Result<Completion, LlmError> {
+        if req.model == CONDUCTOR || req.model == "ollama/classifier" {
+            tokio::time::sleep(Duration::from_millis(360)).await;
+        }
+        self.0.stream(req, sink).await
+    }
+}
+
+#[tokio::test]
+async fn slow_conductor_progress_shows_the_current_backup_until_it_routes() {
+    let (w, mut store) = world();
+    let mut cfg = config(CONDUCTOR);
+    cfg.groups.insert(
+        "conductor".into(),
+        ModelGroup::Backups {
+            models: vec!["ollama/classifier".into(), "ollama/unused".into()],
+        },
+    );
+    let p = SlowConductor(MockProvider::new());
+    p.0.text(CONDUCTOR, "Unusable decision");
+    p.0.text("ollama/classifier", r#"{"complexity":"complex"}"#);
+    let mut ui = TestUi::default();
+    let mut session = Session::new("s1");
+    let b = tiers::begin(
+        &ctx(&w, &p, &cfg),
+        &mut store,
+        &mut ui,
+        &mut session,
+        "Test",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(b.model(), COMPLEX);
+    for model in [CONDUCTOR, "ollama/classifier"] {
+        assert!(
+            ui.events
+                .iter()
+                .filter(|event| matches!(event,
+                    Event::RoutingProgress { model: active, .. } if active == model
+                ))
+                .count()
+                >= 2
+        );
+    }
+    assert!(matches!(ui.events.last(), Some(Event::RoutingFinished)));
+    assert_eq!(
+        p.0.calls()
+            .iter()
+            .map(|c| c.model.as_str())
+            .collect::<Vec<_>>(),
+        [CONDUCTOR, "ollama/classifier"]
+    );
+    // An explicit tier pin cannot start another classifier call.
+    ui.events.clear();
+    tiers::begin(
+        &ctx(&w, &p, &cfg),
+        &mut store,
+        &mut ui,
+        &mut session,
+        "/simple Test",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(p.0.calls().len(), 2);
+    assert!(ui.events.is_empty());
+}
+
+#[tokio::test]
+async fn executor_backups_run_in_order_and_can_decline_api_billing() {
+    let (w, mut store) = world();
+    let mut cfg = config("off");
+    cfg.routing.simple = "ollama/one".into();
+    cfg.groups.insert(
+        "simple".into(),
+        ModelGroup::Backups {
+            models: vec!["ollama/two".into(), SIMPLE.into()],
+        },
+    );
+    let p = MockProvider::new();
+    p.error("ollama/one", LlmError::new("Unavailable"));
+    p.error("ollama/two", LlmError::new("Unavailable"));
+    let mut ui = TestUi::default();
+    let mut session = Session::new("s1");
+    let id = tiers::handle(
+        &ctx(&w, &p, &cfg),
+        &mut store,
+        &mut ui,
+        &mut session,
+        "Test",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        p.calls()
+            .iter()
+            .map(|c| c.model.as_str())
+            .collect::<Vec<_>>(),
+        ["ollama/one", "ollama/two"]
+    );
+    assert_eq!(task(&store, &id).1, "ollama/two");
+    assert!(ui.costlier_asks[0].starts_with(&format!("ollama/two -> {SIMPLE}")));
+}
+
+#[tokio::test]
+async fn executor_does_not_restart_on_a_backup_after_a_tool_step() {
+    let (w, mut store) = world();
+    let mut cfg = config("off");
+    cfg.groups.insert(
+        "simple".into(),
+        ModelGroup::Backups {
+            models: vec!["ollama/backup".into()],
+        },
+    );
+    let p = MockProvider::new();
+    p.tool_call(
+        SIMPLE,
+        "write",
+        "write_file",
+        json!({"path":"out.txt","content":"hello"}),
+    );
+    p.error(SIMPLE, LlmError::new("Unavailable"));
+    let mut ui = TestUi {
+        approve: true,
+        allow_costlier: true,
+        ..Default::default()
+    };
+    let mut session = Session::new("s1");
+    tiers::handle(
+        &ctx(&w, &p, &cfg),
+        &mut store,
+        &mut ui,
+        &mut session,
+        "Test",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(w.project.root.join("out.txt").exists());
+    assert_eq!(p.calls_to("ollama/backup") + p.calls_to(COMPLEX), 0);
+    assert!(ui.costlier_asks.is_empty());
 }

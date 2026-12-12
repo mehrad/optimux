@@ -157,16 +157,25 @@ pub fn apply_models(config: &mut Config, env_key: &str, models: &[String; 3]) {
 /// Set routing to the three picks, each with its own key variable (a model
 /// that already names its own key keeps it).
 pub fn set_models(config: &mut Config, picks: &[crate::wizard::Pick; 3]) {
+    for (role, pick) in ["conductor", "simple", "complex"].into_iter().zip(picks) {
+        if config.routing.primary(role) != Some(&pick.id) {
+            config.groups.remove(role);
+            if role == "complex" {
+                config.settings.pair.clear();
+            }
+        }
+        register_model(config, pick);
+    }
     config.routing.conductor = picks[0].id.clone();
     config.routing.simple = picks[1].id.clone();
     config.routing.complex = picks[2].id.clone();
-    for p in picks {
-        if p.id == "off" {
-            continue;
-        }
-        let entry = config.models.entry(p.id.clone()).or_default();
+}
+
+pub fn register_model(config: &mut Config, pick: &crate::wizard::Pick) {
+    if pick.id != "off" {
+        let entry = config.models.entry(pick.id.clone()).or_default();
         if entry.env_key.is_empty() {
-            entry.env_key = p.env_key.clone();
+            entry.env_key = pick.env_key.clone();
         }
     }
 }
@@ -195,7 +204,7 @@ fn use_preset(app: &mut App, pr: &Preset) -> Result<()> {
     save(app)?;
     if crate::wizard::available() {
         println!("  ✓ Signed in to {} with {}.", pr.label, pr.env_key);
-        crate::wizard::print_router(app);
+        crate::wizard::print_router(app, &app.loaded.config);
     } else {
         println!(
             "Set up omx with {} ({}). Change it any time with `omx init`.",
@@ -242,7 +251,7 @@ pub fn ensure_setup(app: &mut App) -> Result<bool> {
                 );
                 if routing_ready(&app.loaded.config) {
                     if tty {
-                        crate::wizard::print_router(app);
+                        crate::wizard::print_router(app, &app.loaded.config);
                     }
                     return Ok(true);
                 }

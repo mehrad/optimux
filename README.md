@@ -44,11 +44,11 @@ The first run sets omx up by itself:
 1. If you used Optimux, it copies its memory, models, routing and keys from `~/.optimux` once. It only reads from that folder.
 2. Otherwise, if your environment has `OPENAI_API_KEY`, `GEMINI_API_KEY` or `DEEPSEEK_API_KEY`, omx uses that provider with no questions. Conductor and Simple get the provider's cheap models, and Complex gets its strongest.
 3. A Claude key (`ANTHROPIC_API_KEY`) is never used on its own. If it is the only key, omx asks first and reminds you to check that using it from a third-party tool fits Anthropic's terms for your account.
-4. If none of these apply, omx walks you through the router: for each role (Conductor, Simple, Complex) you pick a model from an arrow-key menu that shows its price. The first time you pick a provider, omx signs you in: it can open the provider's API-key page, you paste the key, and omx checks it with one free call. Each role can use a different provider.
+4. If none of these apply, omx walks you through the router: for each role (Conductor, Simple, Complex) you pick a model from an arrow-key menu that shows its price. The first time you pick a provider, omx signs you in: it can open the provider's API-key page, you paste the key, and omx checks it with one free call. Each role can use a different provider and hold more than one model.
 
 At a terminal this starts with omx's fish, drawn in color. With scripted input (a pipe), step 4 is one line-by-line question instead: the provider, then its key.
 
-Run `omx init`, or `/router setup` in a chat, at any time to go through the router setup again. Set `OMX_NO_BROWSER=1` to never open a browser (omx doesn't over SSH either).
+Run `omx init`, `/init models` or `/router setup` to configure the roles. Open `/router complex` to edit just Complex. Add models, change their order and choose **Ordered backups** or **Work together**. The Conductor uses ordered backups only. Set `OMX_NO_BROWSER=1` to never open a browser (omx doesn't over SSH either).
 
 ### ChatGPT via Codex
 
@@ -85,10 +85,10 @@ Commands inside the chat. At a terminal, typing `/` opens a menu of them that na
 | `/model <id>`, `/model auto` | Send every message to one model, or go back to routing |
 | `/mode [supervised\|checkpointed\|auto]` | Show or change how much runs without asking (saved) |
 | `/mode reads on\|off` | Let read-only commands (`ls`, `cat`, `head`, `grep`, `find`, `git status`…) go ahead without asking (on by default) |
-| `/router` | Show the Conductor, Simple and Complex models |
+| `/router` or `/route` | Show the effective Conductor, Simple and Complex models, including backups and teams |
 | `/router conductor\|simple\|complex [model]` | Change one of them, from a menu or by id (saved for every chat; signs in to a new provider) |
 | `/conductor [model\|off]` | The same as `/router conductor` |
-| `/router setup` | Pick all three again |
+| `/router setup` or `/init models` | Edit all three role assignments |
 | `/new` | Start a new chat |
 | `/cost` | What this chat and this project cost, and what routing saved |
 | `/usage [project]` | Calls, tokens, cost and savings across all projects (or this one), like `omx usage` |
@@ -218,13 +218,17 @@ At every level omx asks before anything that publishes, deletes, installs, uses 
 
 A project can have its own `.omx/config.toml`, which may set only `[routing]`, the step limits, `command_timeout`, and its tier agents' `max_steps`, `tools` and `plan_first` (not their `instructions`). It can't add named agents or set `pair`: which paid models run side by side is up to you.
 
+**Model groups.** Startup lists each role with its primary model and backups, or a writer and read-only reviewers. While the Conductor is waiting for a model, the terminal shows its name and elapsed time. Ordered backups run only after a failure. OMX asks before starting a paid backup and stops automatic executor failover once the model has started work. A team sends the task to each selected provider, with their usual API charges or plan usage. Teams need an interactive terminal and background agents enabled.
+
+To use Astra and Claude together, open `/router complex`, select both models and choose **Work together**. The first model writes and the others review. Use the same editor to change the order. `/mode teams off` disables teams chosen by the Conductor. A team you saved for a role still runs for that role.
+
 **Pairs.** `/pair claude gpt <task>` starts agent #n on `claude` and #n+1 on `gpt`, without asking the Conductor. The first one makes the changes. The others are reviewers: they get only the shell, and only commands that read (`ls`, `cat`, `grep`, `git diff`…) inside the project run; anything else is refused without asking you. Each reports when it's done; `/compare n n+1` shows both reports. The panel and `/agents` show them as `complex·claude` and `complex·gpt`, and `/usage` splits the cost by model.
 
 **Teams on their own.** When the Conductor routes a task, it may also say that a team would do it better. This uses the same routing call, so it costs nothing extra. The chat announces every team in color before it starts:
 - **Split:** the task has independent parts in different files, e.g. "add tests for pricing.rs, router.rs and usage.rs", or "do that plan in parallel". One planner call on the Complex model breaks it into 2 to 4 parts, with no file in two parts. It reads the recent chat and the agents' reports, so "split the plan from #3" works. Each part runs as an agent of its own tier and is told its files and who does the rest.
-- **Pair:** one risky complex change (security, data, concurrency). The task runs on `settings.pair` when it is set. Otherwise the Complex agent makes the changes and a Simple agent reviews them, read-only.
+- **Pair:** one risky complex change (security, data, concurrency). If a Complex team is configured, the task runs on that team. Otherwise the Complex agent makes the changes and a Simple agent reviews them, read-only.
 
-If the planner finds nothing to split, one agent does the task and the chat says why. `/mode teams off` (`auto_team = false`) gives one agent per task again; `/split` and `/pair` still work.
+If the planner finds nothing to split, one agent does the task and the chat says why. `/mode teams off` (`auto_team = false`) disables automatic team suggestions. Configured teams and the `/split` and `/pair` commands remain available.
 
 ### Development
 

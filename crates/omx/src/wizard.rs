@@ -13,7 +13,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use console::{Style, style};
 use dialoguer::theme::ColorfulTheme;
 use dialoguer::{Confirm, Input, Password, Select};
-use omx_core::config::validate_env_key;
+use omx_core::config::{Config, ModelGroup, validate_env_key};
 use omx_core::keycheck::{self, KeyCheck};
 use omx_core::pricing;
 
@@ -478,17 +478,55 @@ fn pick_role(
 }
 
 fn pick_local(current: &str) -> Result<Option<Pick>> {
-    let choice = ui(Input::<String>::with_theme(&theme())
-        .with_prompt("Installed Ollama model (use the name shown by ollama list)")
-        .with_initial_text(current.strip_prefix("ollama/").unwrap_or_default())
-        .validate_with(|name: &String| -> Result<(), &str> {
-            if name.trim().is_empty() || name.chars().any(char::is_whitespace) {
-                Err("Enter a local model name without spaces")
-            } else {
-                Ok(())
-            }
-        })
-        .interact_text())?;
+    let installed = [
+        "ollama",
+        "/Applications/Ollama.app/Contents/Resources/ollama",
+    ]
+    .into_iter()
+    .find_map(|program| {
+        std::process::Command::new(program)
+            .arg("list")
+            .output()
+            .ok()
+    });
+    let choice = if let Some(output) = installed.filter(|output| output.status.success()) {
+        let text = String::from_utf8_lossy(&output.stdout);
+        let models: Vec<_> = text
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split_whitespace().next())
+            .collect();
+        if models.is_empty() {
+            println!(
+                "  Ollama has no installed models. Run `ollama pull <model>` or choose another provider."
+            );
+            return Ok(None);
+        }
+        let n = ui(Select::with_theme(&theme())
+            .with_prompt("Installed Ollama model")
+            .items(&models)
+            .default(
+                models
+                    .iter()
+                    .position(|name| current.strip_prefix("ollama/") == Some(*name))
+                    .unwrap_or(0),
+            )
+            .interact_opt())?;
+        let Some(n) = n else { return Ok(None) };
+        models[n].to_string()
+    } else {
+        ui(Input::<String>::with_theme(&theme())
+            .with_prompt("Installed Ollama model (use the name shown by ollama list)")
+            .with_initial_text(current.strip_prefix("ollama/").unwrap_or_default())
+            .validate_with(|name: &String| -> Result<(), &str> {
+                if name.trim().is_empty() || name.chars().any(char::is_whitespace) {
+                    Err("Enter a local model name without spaces")
+                } else {
+                    Ok(())
+                }
+            })
+            .interact_text())?
+    };
     let id = if choice.starts_with("ollama/") {
         choice
     } else {
@@ -530,50 +568,425 @@ pub fn role_index(name: &str) -> Option<usize> {
     ROLES.iter().position(|r| r.name.eq_ignore_ascii_case(name))
 }
 
-/// Change one role from the chat: its menu at a terminal, or `id` when given
-/// (signing in to its provider first if needed). Saves config and keys.
-/// Ok(false) when nothing changed.
+/// Edit one role, rolling back the staged models and keys on cancel or error.
 pub fn change_role(app: &mut App, step: usize, id: Option<&str>) -> Result<bool> {
+    let previous = app.loaded.clone();
+    let result = change_role_inner(app, step, id);
+    if !matches!(result, Ok(true)) {
+        app.loaded = previous;
+    }
+    result
+}
+
+fn change_role_inner(app: &mut App, step: usize, id: Option<&str>) -> Result<bool> {
     let _ctrl_c = CtrlC::catch();
-    let mut this_run = BTreeMap::new();
-    let current = {
-        let r = &app.loaded.config.routing;
-        [r.conductor.clone(), r.simple.clone(), r.complex.clone()]
-    };
-    let pick = match id {
-        None => {
+    let mut keys = BTreeMap::new();
+    let role = ROLES[step].name.to_ascii_lowercase();
+    let mut draft = RoleDraft::load(&app.loaded.config, &role);
+    if let Some(id) = id {
+        if draft.picks.first().is_some_and(|pick| pick.id == id) {
+            return Ok(false);
+        }
+        if draft.picks.len() > 1 {
             if !available() {
-                bail!(
-                    "pick a model: /router {} <provider/model>",
-                    ROLES[step].name.to_lowercase()
-                );
+                bail!("Open /router {role} at a terminal to change its model group.");
             }
-            loop {
-                match pick_role(app, step, &current[step], &mut this_run)? {
-                    None => return Ok(false),
-                    Some(None) => continue,
-                    Some(Some(p)) => break p,
+            if !confirm(&format!("Replace the {role} group with {id}?"), false)? {
+                return Ok(false);
+            }
+        }
+        let Some(pick) = pick_by_id(app, step, id, &mut keys)? else {
+            return Ok(false);
+        };
+        draft = RoleDraft {
+            picks: vec![pick],
+            team: false,
+            names: BTreeMap::new(),
+        };
+    } else {
+        if !available() {
+            bail!(
+                "pick a model: /router {role} <provider/model>, or open the editor at a terminal."
+            );
+        }
+        let Some(edited) = edit_role(app, step, draft, &mut keys)? else {
+            return Ok(false);
+        };
+        draft = edited;
+        if !confirm("Save this model setup?", true)? {
+            return Ok(false);
+        }
+    }
+    draft.apply(&mut app.loaded.config, &role)?;
+    save_drafts(app, keys)?;
+    Ok(true)
+}
+
+fn confirm(prompt: &str, default: bool) -> Result<bool> {
+    ui(Confirm::with_theme(&theme())
+        .with_prompt(prompt)
+        .default(default)
+        .interact())
+}
+
+#[derive(Clone, PartialEq)]
+struct RoleDraft {
+    picks: Vec<Pick>,
+    team: bool,
+    names: BTreeMap<String, String>,
+}
+
+impl RoleDraft {
+    fn load(config: &Config, role: &str) -> Self {
+        let agents = config.team(role);
+        let pick = |id: &str| Pick {
+            id: id.to_string(),
+            env_key: config
+                .models
+                .get(id)
+                .map(|m| m.env_key.clone())
+                .unwrap_or_default(),
+        };
+        let picks = if agents.is_empty() {
+            config
+                .routing
+                .primary(role)
+                .filter(|id| !id.is_empty())
+                .into_iter()
+                .chain(config.backups(role).iter().map(String::as_str))
+                .map(pick)
+                .collect()
+        } else {
+            agents
+                .iter()
+                .filter_map(|name| config.agents.get(name))
+                .map(|profile| pick(&profile.model))
+                .collect()
+        };
+        Self {
+            picks,
+            team: !agents.is_empty(),
+            names: agents
+                .iter()
+                .filter_map(|name| {
+                    config
+                        .agents
+                        .get(name)
+                        .map(|profile| (profile.model.clone(), name.clone()))
+                })
+                .collect(),
+        }
+    }
+
+    fn apply(self, config: &mut Config, role: &str) -> Result<()> {
+        if self == Self::load(config, role) {
+            return Ok(());
+        }
+        for (id, name) in &self.names {
+            if config
+                .agents
+                .get(name)
+                .is_some_and(|profile| profile.model != *id)
+            {
+                bail!("Agent name '{name}' already belongs to a different model.");
+            }
+        }
+        let mut ids = self
+            .picks
+            .into_iter()
+            .map(|pick| {
+                setup::register_model(config, &pick);
+                pick.id
+            })
+            .collect::<Vec<_>>();
+        let group = if ids.len() < 2 {
+            None
+        } else if self.team {
+            let former = config.team(role).to_vec();
+            let agents = ids
+                .iter()
+                .map(|id| {
+                    let original = former
+                        .iter()
+                        .find(|name| config.agents[*name].model == *id)
+                        .cloned()
+                        .unwrap_or_else(|| agent_for(config, id));
+                    let Some(name) = self.names.get(id).filter(|name| **name != original) else {
+                        return original;
+                    };
+                    let profile = config.agents[&original].clone();
+                    config.agents.entry(name.clone()).or_insert(profile);
+                    name.clone()
+                })
+                .collect();
+            Some(ModelGroup::Team { agents })
+        } else {
+            Some(ModelGroup::Backups {
+                models: ids.split_off(1),
+            })
+        };
+        let primary = ids.remove(0);
+        match role {
+            "conductor" => config.routing.conductor = primary,
+            "simple" => config.routing.simple = primary,
+            "complex" => {
+                config.routing.complex = primary;
+                config.settings.pair.clear();
+            }
+            _ => unreachable!("wizard role"),
+        }
+        if let Some(group) = group {
+            config.groups.insert(role.into(), group);
+        } else {
+            config.groups.remove(role);
+        }
+        Ok(())
+    }
+
+    fn labels(&self) -> Vec<String> {
+        self.picks
+            .iter()
+            .enumerate()
+            .map(|(i, pick)| {
+                let duty = match (self.picks.len(), self.team, i) {
+                    (_, _, _) if pick.id == "off" => "Off",
+                    (1, _, _) => "Solo",
+                    (_, true, 0) => "Writer",
+                    (_, true, _) => "Read-only reviewer",
+                    (_, false, 0) => "Primary",
+                    (_, false, _) => "Backup",
+                };
+                let name = self.names.get(&pick.id).filter(|_| self.team);
+                match name {
+                    Some(name) => format!("{duty} · {} ({name})", pick.id),
+                    None => format!("{duty} · {}", pick.id),
+                }
+            })
+            .collect()
+    }
+}
+
+fn agent_for(config: &mut Config, id: &str) -> String {
+    if let Some(name) = config
+        .named_agents()
+        .into_iter()
+        .find(|name| config.agents[*name].model == id)
+    {
+        return name.into();
+    }
+    let model = id.rsplit('/').next().unwrap_or(id);
+    let base = if id.starts_with("codex/") && model.ends_with("astra") {
+        "astra".to_string()
+    } else if id.starts_with("anthropic/") {
+        "claude".to_string()
+    } else {
+        model
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .take(16)
+            .collect::<String>()
+    };
+    let base = if base.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && !matches!(base.as_str(), "simple" | "complex")
+    {
+        base.to_ascii_lowercase()
+    } else {
+        "model".into()
+    };
+    let mut name = base.clone();
+    let mut suffix = 2;
+    while config.agents.contains_key(&name) {
+        name = format!("{base}-{suffix}");
+        suffix += 1;
+    }
+    config.agents.entry(name.clone()).or_default().model = id.into();
+    name
+}
+
+fn edit_role(
+    app: &mut App,
+    step: usize,
+    mut draft: RoleDraft,
+    keys: &mut BTreeMap<String, String>,
+) -> Result<Option<RoleDraft>> {
+    if draft.picks.is_empty() {
+        loop {
+            match pick_role(app, step, "", keys)? {
+                None => return Ok(None),
+                Some(None) => continue,
+                Some(Some(pick)) => {
+                    draft.picks.push(pick);
+                    break;
                 }
             }
         }
-        Some(id) => {
-            let Some(p) = pick_by_id(app, step, id, &mut this_run)? else {
-                return Ok(false);
-            };
-            p
-        }
-    };
-    let mut picks = current.map(|id| Pick {
-        env_key: String::new(),
-        id,
-    });
-    picks[step] = pick;
-    for (k, v) in &this_run {
-        app.loaded.secrets.set(k, v)?;
     }
-    setup::set_models(&mut app.loaded.config, &picks);
-    setup::save(app)?;
-    Ok(true)
+    loop {
+        let mut items = vec![
+            "Done with this role".to_string(),
+            "Add model".into(),
+            "Replace primary".into(),
+        ];
+        let has_mode = step != 0 && draft.picks.len() > 1;
+        if has_mode {
+            items.push(if draft.team {
+                "Mode · Work together (writer and reviewers)".into()
+            } else {
+                "Mode · Ordered backups".into()
+            });
+        }
+        let action_count = items.len();
+        items.extend(draft.labels());
+        let Some(index) = ui(Select::with_theme(&theme())
+            .with_prompt(format!(
+                "{} models (↑↓ · Enter · Esc back)",
+                ROLES[step].name
+            ))
+            .items(&items)
+            .default(0)
+            .interact_opt())?
+        else {
+            return Ok(None);
+        };
+        match index {
+            0 => return Ok(Some(draft)),
+            1 | 2 => {
+                let replace = index == 2 || draft.picks[0].id == "off";
+                let current = if replace {
+                    draft.picks[0].id.as_str()
+                } else {
+                    ""
+                };
+                let Some(Some(pick)) = pick_role(app, step, current, keys)? else {
+                    continue;
+                };
+                if pick.id == "off" {
+                    if draft.picks.len() == 1
+                        || confirm("Turn the Conductor off and remove its backups?", false)?
+                    {
+                        draft.picks = vec![pick];
+                    }
+                } else if draft.picks.iter().any(|p| p.id == pick.id) {
+                    println!("  This role already includes {}.", pick.id);
+                } else if replace {
+                    draft.picks[0] = pick;
+                } else if step == 0 && draft.picks.len() == 4 {
+                    println!("  The Conductor supports up to three backups.");
+                } else {
+                    draft.picks.push(pick);
+                    if step != 0 && draft.picks.len() == 2 {
+                        let Some(team) = pick_mode(false)? else {
+                            draft.picks.pop();
+                            continue;
+                        };
+                        draft.team = team;
+                    }
+                }
+            }
+            3 if has_mode => {
+                if let Some(team) = pick_mode(draft.team)? {
+                    draft.team = team;
+                }
+            }
+            _ => {
+                let position = index - action_count;
+                if draft.picks.len() < 2 {
+                    continue;
+                }
+                let mut actions = vec![
+                    "Make primary / writer",
+                    "Move up",
+                    "Move down",
+                    "Remove model",
+                ];
+                if draft.team {
+                    actions.push("Set agent name");
+                }
+                match ui(Select::with_theme(&theme())
+                    .with_prompt(&draft.picks[position].id)
+                    .items(actions)
+                    .default(0)
+                    .interact_opt())?
+                {
+                    Some(0) => draft.picks[..=position].rotate_right(1),
+                    Some(1) if position > 0 => draft.picks.swap(position, position - 1),
+                    Some(2) if position + 1 < draft.picks.len() => {
+                        draft.picks.swap(position, position + 1)
+                    }
+                    Some(3) => {
+                        let removed = draft.picks.remove(position);
+                        draft.names.remove(&removed.id);
+                    }
+                    Some(4) => {
+                        let id = &draft.picks[position].id;
+                        let name = ui(Input::<String>::with_theme(&theme())
+                            .with_prompt("Agent name (letters, numbers, - or _)")
+                            .with_initial_text(draft.names.get(id).cloned().unwrap_or_default())
+                            .allow_empty(true)
+                            .validate_with(|name: &String| -> Result<(), &str> {
+                                if name.is_empty() {
+                                    return Ok(());
+                                }
+                                if !omx_core::config::is_agent_name(name)
+                                    || matches!(name.as_str(), "simple" | "complex")
+                                {
+                                    return Err(
+                                        "Use 1–20 letters, numbers, hyphens or underscores",
+                                    );
+                                }
+                                if app
+                                    .loaded
+                                    .config
+                                    .agents
+                                    .get(name)
+                                    .is_some_and(|profile| profile.model != *id)
+                                    || draft
+                                        .names
+                                        .iter()
+                                        .any(|(other, value)| other != id && value == name)
+                                {
+                                    return Err("Another model already uses this name");
+                                }
+                                Ok(())
+                            })
+                            .interact_text())?;
+                        if !name.is_empty() {
+                            draft.names.insert(id.clone(), name);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn pick_mode(team: bool) -> Result<Option<bool>> {
+    let options = [
+        "Ordered backups · try another model after a failure",
+        "Work together · send the task to each provider (API charges and plan usage apply)",
+    ];
+    Ok(ui(Select::with_theme(&theme())
+        .with_prompt("How should these models run?")
+        .items(options)
+        .default(usize::from(team))
+        .interact_opt())?
+    .map(|index| index == 1))
+}
+
+fn save_drafts(app: &mut App, keys: BTreeMap<String, String>) -> Result<()> {
+    app.loaded.config.validate()?;
+    let used = app.loaded.config.secret_env_keys();
+    for (key, value) in keys {
+        if used.contains(&key) {
+            app.loaded.secrets.set(&key, &value)?;
+        }
+    }
+    // Save credentials first so a successful config write never references keys
+    // that could not be written.
+    app.loaded.secrets.save(&app.loaded.paths.secrets())?;
+    app.loaded.config.save(&app.loaded.paths.config())?;
+    Ok(())
 }
 
 /// A model typed after /router: one omx knows, a provider it has a preset
@@ -656,49 +1069,37 @@ fn pick_by_id(
     }))
 }
 
-/// Each role's model and price, one line each, after `indent`.
-pub fn router_rows(app: &App, routing: &omx_core::config::Routing, indent: &str) -> Vec<String> {
+/// All effective models, labeled with their responsibilities.
+pub fn router_rows(app: &App, config: &Config, indent: &str) -> Vec<String> {
     let teal = Style::new().color256(37);
-    let dim = Style::new().dim();
-    let picks = [&routing.conductor, &routing.simple, &routing.complex];
-    let width = picks.iter().map(|p| p.len()).max().unwrap_or(0);
-    ROLES
-        .iter()
-        .zip(picks)
-        .map(|(role, id)| {
-            let (id, price) = if id == "off" {
-                (
-                    "off".to_string(),
-                    "every request goes to Simple".to_string(),
-                )
+    let mut rows = Vec::new();
+    for role in &ROLES {
+        let draft = RoleDraft::load(config, &role.name.to_ascii_lowercase());
+        for (i, (label, pick)) in draft.labels().into_iter().zip(&draft.picks).enumerate() {
+            let title = if i == 0 { role.name } else { "" };
+            let rate = if pick.id == "off" {
+                String::new()
             } else {
-                (id.clone(), price(app, id))
+                price(app, &pick.id)
             };
-            format!(
-                "{indent}{} {:<width$}   {}",
-                teal.apply_to(format!("{:<10}", role.name)),
-                id,
-                dim.apply_to(price)
-            )
-        })
-        .collect()
+            rows.push(format!(
+                "{indent}{} {label}  {rate}",
+                teal.apply_to(format!("{title:<10}"))
+            ));
+        }
+    }
+    rows
 }
 
-/// "Your router": each role's model and price, and where it was saved.
-pub fn print_router(app: &App) {
-    let teal = Style::new().color256(37).bold();
-    let dim = Style::new().dim();
-    println!("\n  {}", teal.apply_to("Your router"));
-    for row in router_rows(app, &app.loaded.config.routing, "    ") {
+pub fn print_router(app: &App, config: &Config) {
+    println!("\n  Your router");
+    for row in router_rows(app, config, "    ") {
         println!("{row}");
     }
-    println!(
-        "  {}\n",
-        dim.apply_to(format!(
-            "Saved to {}. Change it with /router in a chat, or `omx init`.",
-            app.loaded.paths.home.display()
-        ))
-    );
+    println!("  Each role supports multiple models. Edit with /init models or /router <role>.");
+    if !config.named_agents().is_empty() {
+        println!("  Named agents · {}", config.named_agents().join(", "));
+    }
 }
 
 /// While the wizard runs, Ctrl-C brings the cursor back (menus hide it)
@@ -749,30 +1150,13 @@ fn run_setup(app: &mut App) -> Result<()> {
     if crate::codex::executable().is_none() {
         println!("  ChatGPT via Codex requires an available Codex CLI.");
     }
-    println!("  omx sends each request to one of three models:");
-    for r in &ROLES {
-        println!(
-            "    {} {:<10} {}",
-            teal.apply_to("●"),
-            r.name,
-            dim.apply_to(r.what)
-        );
-    }
-    println!(
-        "  {}",
-        dim.apply_to(
-            "Pick a model for each. The first time you pick a provider, omx helps you sign in."
-        )
-    );
-
-    let current = {
-        let r = &app.loaded.config.routing;
-        [r.conductor.clone(), r.simple.clone(), r.complex.clone()]
-    };
-    let mut picks: [Option<Pick>; 3] = [None, None, None];
-    let mut this_run: BTreeMap<String, String> = BTreeMap::new();
+    println!("  Each role supports multiple models. Choose backups or an executor team.");
+    println!("  ChatGPT via Codex is available for Complex work.");
+    let mut drafts =
+        ROLES.map(|role| RoleDraft::load(&app.loaded.config, &role.name.to_ascii_lowercase()));
+    let mut keys = BTreeMap::new();
     let mut step = 0;
-    while step < 3 {
+    while step < ROLES.len() {
         let role = &ROLES[step];
         println!(
             "\n  {}  {}  {}/3 {}: {}",
@@ -782,41 +1166,24 @@ fn run_setup(app: &mut App) -> Result<()> {
             role.name,
             dim.apply_to(role.what)
         );
-        let start = picks[step]
-            .as_ref()
-            .map(|p| p.id.as_str())
-            .unwrap_or(&current[step])
-            .to_string();
-        let Some(choice) = pick_role(app, step, &start, &mut this_run)? else {
-            if step == 0 {
-                bail!("setup cancelled; run `omx` or `omx init` to start again");
+        match edit_role(app, step, drafts[step].clone(), &mut keys)? {
+            Some(draft) => {
+                drafts[step] = draft;
+                step += 1;
             }
-            step -= 1;
-            continue;
-        };
-        if let Some(p) = choice {
-            println!("  {} {:<10} {}", teal.apply_to("✓"), role.name, p.id);
-            picks[step] = Some(p);
-            step += 1;
+            None if step > 0 => step -= 1,
+            None => bail!("Model setup cancelled."),
         }
     }
-
-    let picks = picks.map(|p| p.expect("every role picked"));
-    let summary = picks.each_ref().map(|pick| pick.id.as_str()).join(" / ");
-    if !ui(Confirm::with_theme(&theme())
-        .with_prompt(format!("Save model setup ({summary})?"))
-        .default(true)
-        .interact())?
-    {
+    for (role, draft) in ROLES.iter().zip(drafts) {
+        println!("  {} · {}", role.name, draft.labels().join(" / "));
+        draft.apply(&mut app.loaded.config, &role.name.to_ascii_lowercase())?;
+    }
+    if !confirm("Save model setup?", true)? {
         bail!("Model setup cancelled.");
     }
-    for (k, v) in &this_run {
-        app.loaded.secrets.set(k, v)?;
-    }
-    setup::set_models(&mut app.loaded.config, &picks);
-    setup::save(app)?;
-
-    print_router(app);
+    save_drafts(app, keys)?;
+    print_router(app, &app.loaded.config);
     Ok(())
 }
 

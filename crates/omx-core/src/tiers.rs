@@ -13,7 +13,7 @@
 //! - An escalation for being stuck keeps the chat on Complex.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rusqlite::params;
 
@@ -241,11 +241,33 @@ async fn resolve_tier(
         return Ok((t, false, Team::Solo));
     }
     let routing = &ctx.config.routing;
-    let d = router::route(ctx.provider, ctx.cooldowns, routing, ctx.tools.mask, prompt).await?;
-    if let Some(u) = d.usage {
-        tally.calls += 1;
-        agent::meter(ctx, store, tally, "conductor", &d.model, u, d.ms, false);
+    let started = Instant::now();
+    let mut decision: Option<router::RouteDecision> = None;
+    for model in std::iter::once(&routing.conductor).chain(ctx.config.backups("conductor")) {
+        if let Some(last) = &decision {
+            if !ctx.cooldowns.is_available(model) {
+                continue;
+            }
+            if uses_api(model) && !ui.allow_costlier(&last.model, &last.note, model).await {
+                break;
+            }
+            ui.event(Event::Note(format!(
+                "Conductor: {}. Trying {model}.",
+                last.note
+            )));
+        }
+        let d = classify_with_progress(ctx, ui, model, prompt, started).await?;
+        if let Some(u) = d.usage {
+            tally.calls += 1;
+            agent::meter(ctx, store, tally, "conductor", &d.model, u, d.ms, false);
+        }
+        let done = d.note.is_empty();
+        decision = Some(d);
+        if done {
+            break;
+        }
     }
+    let d = decision.expect("routing always considers the primary");
     let off = routing.conductor_off();
     row.conductor_model = Some(d.model.clone());
     if !d.note.is_empty() {
@@ -291,7 +313,9 @@ async fn resolve_tier(
         && d.note.is_empty()
         && team == Team::Solo
         && tier == d.tier
-        && ctx.config.settings.pair.is_empty()
+        && ctx.config.team("simple").is_empty()
+        && ctx.config.team("complex").is_empty()
+        && ctx.config.groups.is_empty()
         && !ctx.tools.read_only
         && ctx.cooldowns.is_available(model_of(routing, tier.other()))
         && let Ok(advice) =
@@ -310,6 +334,45 @@ async fn resolve_tier(
     }
     session.tier = Some(tier);
     Ok((tier, chat, team))
+}
+
+fn uses_api(model: &str) -> bool {
+    !matches!(crate::llm::provider_of(model), "ollama" | "codex")
+}
+
+async fn classify_with_progress(
+    ctx: &Ctx<'_>,
+    ui: &mut dyn Ui,
+    model: &str,
+    prompt: &str,
+    started: Instant,
+) -> crate::Result<router::RouteDecision> {
+    let route = router::route_model(ctx.provider, ctx.cooldowns, model, ctx.tools.mask, prompt);
+    if model.is_empty()
+        || model == crate::config::CONDUCTOR_OFF
+        || !ctx.cooldowns.is_available(model)
+    {
+        return route.await;
+    }
+    tokio::pin!(route);
+    let mut ticks = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_millis(150),
+        Duration::from_millis(120),
+    );
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut route => {
+                ui.event(Event::RoutingFinished);
+                return result;
+            }
+            _ = ticks.tick() => ui.event(Event::RoutingProgress {
+                model: model.to_string(),
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            }),
+        }
+    }
 }
 
 /// Where a request runs: a tier of the routing, or an override.
@@ -348,7 +411,7 @@ pub struct Begun {
     pub agent: bool,
     /// A named agent of a pair (`[agents.<name>]`): its name, and the label
     /// shown and stored as the tier ("complex·claude").
-    named: Option<(String, String)>,
+    named: Option<(String, String, Tier)>,
     /// A reviewer of a pair: it may only read (see `ToolEnv::read_only`).
     pub review: bool,
     /// The Conductor thinks a team would do it better (see [`team`]).
@@ -376,22 +439,29 @@ impl Begun {
     /// ("complex·claude").
     pub fn role(&self) -> &str {
         match &self.named {
-            Some((_, label)) => label,
+            Some((_, label, _)) => label,
             None => self.seat.role(),
         }
     }
     /// The named agent it runs as, if any.
     pub fn agent_name(&self) -> Option<&str> {
-        self.named.as_ref().map(|(n, _)| n.as_str())
+        self.named.as_ref().map(|(n, _, _)| n.as_str())
     }
 
     /// Run this request as the named agent `name` on `model` instead of
     /// where the Conductor put it (no escalation or fallback then).
-    pub fn assign(&mut self, name: &str, model: &str) {
+    pub fn assign(&mut self, name: &str, model: &str, tier: Tier) {
         self.seat = Seat::Override;
         self.model = model.to_string();
         self.chat = false;
-        self.named = Some((name.to_string(), named_label(name)));
+        self.named = Some((name.to_string(), format!("{}·{name}", tier.as_str()), tier));
+    }
+
+    pub fn tier(&self) -> Option<Tier> {
+        match self.seat {
+            Seat::Tier(tier) => Some(tier),
+            Seat::Override => None,
+        }
     }
     pub fn model(&self) -> &str {
         &self.model
@@ -399,11 +469,6 @@ impl Begun {
     pub fn message(&self) -> &str {
         &self.message
     }
-}
-
-/// How a named agent shows: "complex·claude".
-pub fn named_label(name: &str) -> String {
-    format!("complex·{name}")
 }
 
 /// Start `message` as the named agent `name` on `model`: its own task, no
@@ -415,6 +480,18 @@ pub fn begin_named(
     message: &str,
     name: &str,
     model: &str,
+) -> crate::Result<Begun> {
+    begin_named_on(ctx, store, session, message, name, model, Tier::Complex)
+}
+
+pub fn begin_named_on(
+    ctx: &Ctx<'_>,
+    store: &mut Store,
+    session: &Session,
+    message: &str,
+    name: &str,
+    model: &str,
+    tier: Tier,
 ) -> crate::Result<Begun> {
     let task_id = new_id("t");
     insert_task(store, &task_id, &session.id, ctx.project_key, message)?;
@@ -433,7 +510,7 @@ pub fn begin_named(
         review: false,
         team: Team::Solo,
     };
-    b.assign(name, model);
+    b.assign(name, model, tier);
     Ok(b)
 }
 
@@ -726,16 +803,30 @@ async fn run_request(
     let routing = &ctx.config.routing;
     let message = b.message.as_str();
     let named = b.named.as_ref();
+    let profile_config = named.map(|(name, _, tier)| {
+        let mut config = ctx.config.clone();
+        config.inherit_agent_profile(name, tier.as_str());
+        config
+    });
+    let ctx = match &profile_config {
+        Some(config) => &Ctx {
+            config,
+            tools: crate::tools::ToolEnv { ..ctx.tools },
+            ..*ctx
+        },
+        None => ctx,
+    };
     let tally = &mut b.tally;
     let row = &mut b.row;
     let (mut seat, mut model) = (b.seat, b.model.clone());
     // Don't spend a request on a model known to be down (this switch isn't sticky)
     if let Seat::Tier(tier) = seat
+        && ctx.config.backups(tier.as_str()).is_empty()
         && let Some(info) = ctx.cooldowns.cooldown(&model)
     {
         match fallback_for(tier, &model, routing, ctx.cooldowns) {
             Some((alt_tier, alt)) => {
-                if alt_tier == Tier::Complex
+                if (alt_tier == Tier::Complex || (!uses_api(&model) && uses_api(&alt)))
                     && !ui.allow_costlier(&model, &info.summary, &alt).await
                 {
                     row.tier = tier.as_str().into();
@@ -827,8 +918,33 @@ async fn run_request(
     'request: {
         let role = role.as_str();
         let mut steps = steps_for(&seat);
+        let mut first_step = tally.steps + 1;
         let mut result =
             agent::run_turn(ctx, store, ui, &model, role, &mut messages, steps, tally).await;
+        if let Seat::Tier(tier) = seat {
+            for backup in ctx.config.backups(tier.as_str()) {
+                // Each provider must fail before completing even one model step.
+                // A completed step may have executed a tool.
+                let Err(failure) = &result else { break };
+                if tally.steps != first_step || failure.streamed() {
+                    break;
+                }
+                if !ctx.cooldowns.is_available(backup) {
+                    continue;
+                }
+                let reason = failure.info().summary.clone();
+                if uses_api(backup) && !ui.allow_costlier(&model, &reason, backup).await {
+                    row.outcome = "provider_error".into();
+                    return Ok(());
+                }
+                ui.event(Event::Note(format!("Fell back to {backup}: {reason}")));
+                model.clone_from(backup);
+                row.model.clone_from(backup);
+                first_step = tally.steps + 1;
+                result = agent::run_turn(ctx, store, ui, &model, role, &mut messages, steps, tally)
+                    .await;
+            }
+        }
         // Out of steps: ask what to do, and run on here when more are asked for
         let mut chose_escalate = false;
         while matches!(result, Ok(Outcome::LoopLimit)) && ctx.config.settings.confirm_auto_escalate
@@ -893,8 +1009,12 @@ async fn run_request(
             Seat::Tier(t) => Some(*t),
             Seat::Override => None,
         };
+        let unsafe_restart = provider_problem
+            && tier.is_some_and(|tier| !ctx.config.backups(tier.as_str()).is_empty())
+            && (tally.steps != first_step
+                || result.as_ref().is_err_and(|failure| failure.streamed()));
         let fallback = match tier {
-            Some(t) if t == Tier::Simple || provider_problem => {
+            Some(t) if !unsafe_restart && (t == Tier::Simple || provider_problem) => {
                 fallback_for(t, &model, routing, ctx.cooldowns)
             }
             _ => None,
@@ -914,6 +1034,11 @@ async fn run_request(
                         }
                     }
                 };
+                let hint = if unsafe_restart {
+                    "The model already started work. Review the task before trying another model."
+                } else {
+                    &hint
+                };
                 ui.event(Event::Note(format!("{reason}. {hint}")));
             } else if reason.starts_with("step limit") {
                 ui.event(Event::Note(format!(
@@ -922,8 +1047,10 @@ async fn run_request(
             }
             break 'request;
         };
-        if fb_tier == Tier::Complex && !chose_escalate {
-            let ask = provider_problem || ctx.config.settings.confirm_auto_escalate;
+        if !chose_escalate {
+            let ask = (fb_tier == Tier::Complex
+                && (provider_problem || ctx.config.settings.confirm_auto_escalate))
+                || (!uses_api(&model) && uses_api(&fb_model));
             if ask && !ui.allow_costlier(&model, &reason, &fb_model).await {
                 ui.event(Event::Note(format!(
                     "Not moved to {fb_model}. Send a new message to go on with {model}, or /complex to switch."

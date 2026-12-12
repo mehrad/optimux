@@ -188,6 +188,12 @@ pub enum Event {
     /// A line from omx itself (routing, escalation, warnings).
     Note(String),
     Announcement(String),
+    /// Transient routing status. Elapsed time is measured across classifier attempts.
+    RoutingProgress {
+        model: String,
+        elapsed_ms: u64,
+    },
+    RoutingFinished,
     /// The turn's answer is complete (one per model call that ended in text).
     Done,
 }

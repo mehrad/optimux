@@ -229,7 +229,16 @@ pub async fn route(
     mask: &SecretMask,
     prompt: &str,
 ) -> Result<RouteDecision> {
-    let model = routing.conductor.as_str();
+    route_model(provider, cooldowns, &routing.conductor, mask, prompt).await
+}
+
+pub(crate) async fn route_model(
+    provider: &dyn Provider,
+    cooldowns: &Cooldowns,
+    model: &str,
+    mask: &SecretMask,
+    prompt: &str,
+) -> Result<RouteDecision> {
     if model.is_empty() {
         return Err(Error::Invalid(
             "Routing isn't configured: set routing.conductor (or \"off\") in ~/.omx/config.toml, or run `omx init`.".into(),
@@ -258,7 +267,7 @@ pub async fn route(
         tools: Vec::new(),
         options: conductor_options(model),
     };
-    let mut result = provider.complete(&req).await;
+    let mut result = complete_route(provider, &req).await;
     // A refused request is tried once more without the extras (thinking level,
     // JSON mode, temperature), which not every model accepts.
     if let Err(e) = &result {
@@ -269,7 +278,7 @@ pub async fn route(
                 timeout: Some(CONDUCTOR_TIMEOUT),
                 ..Default::default()
             };
-            result = provider.complete(&req).await;
+            result = complete_route(provider, &req).await;
         }
     }
     let ms = started.elapsed().as_millis() as u64;
@@ -302,6 +311,15 @@ pub async fn route(
             team: Team::Solo,
         },
     })
+}
+
+async fn complete_route(
+    provider: &dyn Provider,
+    req: &ChatRequest,
+) -> std::result::Result<crate::llm::Completion, LlmError> {
+    tokio::time::timeout(CONDUCTOR_TIMEOUT, provider.complete(req))
+        .await
+        .unwrap_or_else(|_| Err(LlmError::timed_out("Conductor request timed out")))
 }
 
 fn failure_note(cooldowns: &Cooldowns, model: &str, e: &LlmError) -> String {
