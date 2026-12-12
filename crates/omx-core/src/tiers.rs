@@ -23,6 +23,7 @@ use crate::llm::Message;
 use crate::providers::Cooldowns;
 use crate::router::{self, Tier};
 use crate::store::{self, Store};
+use crate::team::{self, Part, Team};
 use crate::tools::{Event, LimitChoice, Ui};
 use crate::usage;
 
@@ -212,18 +213,18 @@ async fn resolve_tier(
     prompt: &str,
     tally: &mut Tally,
     row: &mut TaskRow,
-) -> crate::Result<(Tier, bool)> {
+) -> crate::Result<(Tier, bool, Team)> {
     if wants_ultrathink(prompt) {
         // asked for: no Conductor call. A pinned chat stays pinned.
         if !session.pinned {
             session.tier = Some(Tier::Complex);
         }
-        return Ok((Tier::Complex, false));
+        return Ok((Tier::Complex, false, Team::Solo));
     }
     if session.pinned
         && let Some(t) = session.tier
     {
-        return Ok((t, false));
+        return Ok((t, false, Team::Solo));
     }
     let routing = &ctx.config.routing;
     let d = router::route(ctx.provider, ctx.cooldowns, routing, ctx.tools.mask, prompt).await?;
@@ -243,8 +244,13 @@ async fn resolve_tier(
         row.conductor_tier = Some(d.tier.as_str().into());
     }
     let chat = d.chat && d.note.is_empty() && !off;
+    let team = if d.note.is_empty() && !off && !chat {
+        d.team
+    } else {
+        Team::Solo
+    };
     if off && let Some(t) = session.tier {
-        return Ok((t, false)); // Conductor off: only escalation changes the tier
+        return Ok((t, false, Team::Solo)); // Conductor off: only escalation changes the tier
     }
     let tier = match (d.tier, session.tier) {
         (Tier::Complex, prev) => {
@@ -266,7 +272,7 @@ async fn resolve_tier(
         (Tier::Simple, _) => Tier::Simple,
     };
     session.tier = Some(tier);
-    Ok((tier, chat))
+    Ok((tier, chat, team))
 }
 
 /// Where a request runs: a tier of the routing, or an override.
@@ -308,9 +314,24 @@ pub struct Begun {
     named: Option<(String, String)>,
     /// A reviewer of a pair: it may only read (see `ToolEnv::read_only`).
     pub review: bool,
+    /// The Conductor thinks a team would do it better (see [`team`]).
+    pub team: Team,
 }
 
 impl Begun {
+    /// Run a different message on `tier` (a part of a split takes over the
+    /// routed request, with the Conductor's and planner's costs). Keeps
+    /// the current model when the tier has none.
+    pub fn reassign(&mut self, message: &str, tier: Tier, routing: &Routing) {
+        self.message = message.to_string();
+        let model = model_of(routing, tier);
+        if !model.is_empty() {
+            self.seat = Seat::Tier(tier);
+            self.model = model.to_string();
+        }
+        self.chat = false;
+        self.team = Team::Solo;
+    }
     pub fn task_id(&self) -> &str {
         &self.task_id
     }
@@ -373,10 +394,125 @@ pub fn begin_named(
         agent: false,
         named: None,
         review: false,
+        team: Team::Solo,
     };
     b.assign(name, model);
     Ok(b)
 }
+
+/// Start `message` on `tier` without asking the Conductor: a part of a
+/// split, or the reviewer of a pair. It escalates and falls back like any
+/// request on that tier.
+pub fn begin_tier(
+    ctx: &Ctx<'_>,
+    store: &mut Store,
+    session: &Session,
+    message: &str,
+    tier: Tier,
+) -> crate::Result<Begun> {
+    let model = model_of(&ctx.config.routing, tier);
+    if model.is_empty() {
+        return Err(crate::Error::Invalid(format!(
+            "routing.{} isn't set: add it to ~/.omx/config.toml or run `omx init`.",
+            tier.as_str()
+        )));
+    }
+    let task_id = new_id("t");
+    insert_task(store, &task_id, &session.id, ctx.project_key)?;
+    Ok(Begun {
+        task_id,
+        seat: Seat::Tier(tier),
+        model: model.to_string(),
+        message: message.to_string(),
+        started: Instant::now(),
+        tally: Tally::default(),
+        row: TaskRow::default(),
+        chat: false,
+        work: String::new(),
+        agent: false,
+        named: None,
+        review: false,
+        team: Team::Solo,
+    })
+}
+
+/// The model that plans a split: Complex, else Simple when Complex isn't
+/// set or is paused after errors.
+pub fn planner_model<'a>(routing: &'a Routing, cooldowns: &Cooldowns) -> &'a str {
+    let complex = model_of(routing, Tier::Complex);
+    if !complex.is_empty() && cooldowns.is_available(complex) {
+        complex
+    } else {
+        model_of(routing, Tier::Simple)
+    }
+}
+
+/// Ask the planner to split `request` into parts (one call, metered on
+/// `b`'s task). `context` is what it sees of the chat ([`team::context`]).
+/// Err says why there is no usable plan; `b` can still run alone then.
+pub async fn plan_split(
+    ctx: &Ctx<'_>,
+    store: &mut Store,
+    b: &mut Begun,
+    request: &str,
+    context: &str,
+) -> std::result::Result<Vec<Part>, String> {
+    let model = planner_model(&ctx.config.routing, ctx.cooldowns).to_string();
+    if model.is_empty() {
+        return Err("no model is set up to plan it".into());
+    }
+    let req = crate::llm::ChatRequest {
+        model: model.clone(),
+        messages: ctx
+            .tools
+            .mask
+            .mask_messages(&team::planner_messages(request, context)),
+        tools: Vec::new(),
+        options: crate::llm::CallOptions {
+            json_mode: router::supports_json_mode(&model),
+            timeout: Some(PLANNER_TIMEOUT),
+            ..Default::default()
+        },
+    };
+    let ctx = Ctx {
+        provider: ctx.provider,
+        cooldowns: ctx.cooldowns,
+        config: ctx.config,
+        tools: crate::tools::ToolEnv { ..ctx.tools },
+        project_key: ctx.project_key,
+        task_id: Some(&b.task_id),
+        retry_delay: ctx.retry_delay,
+    };
+    let started = Instant::now();
+    let result = ctx.provider.complete(&req).await;
+    let ms = started.elapsed().as_millis() as u64;
+    match result {
+        Ok(c) => {
+            let u = c
+                .usage
+                .unwrap_or_else(|| crate::usage::estimate(&req.messages, &c.text));
+            b.tally.calls += 1;
+            agent::meter(
+                &ctx,
+                store,
+                &mut b.tally,
+                "planner",
+                &model,
+                u,
+                ms,
+                c.usage.is_none(),
+            );
+            team::parse_plan(&c.text)
+        }
+        Err(e) => {
+            ctx.cooldowns.record_failure(&model, &e);
+            Err(format!("the call to {model} failed: {}", e.message))
+        }
+    }
+}
+
+/// How long the planner may take.
+pub const PLANNER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
 
 /// Start one message of the chat: make its task and pick where it runs
 /// (asking the Conductor). None for a bare `/simple` or `/complex`.
@@ -414,6 +550,7 @@ pub async fn begin(
         agent: false,
         named: None,
         review: false,
+        team: Team::Solo,
     };
     let ctx = Ctx {
         provider: ctx.provider,
@@ -425,10 +562,10 @@ pub async fn begin(
         retry_delay: ctx.retry_delay,
     };
     let picked = match &session.model_override {
-        Some(m) => Ok((Seat::Override, m.clone(), false)),
+        Some(m) => Ok((Seat::Override, m.clone(), false, Team::Solo)),
         None => {
             match resolve_tier(&ctx, store, ui, session, message, &mut b.tally, &mut b.row).await {
-                Ok((tier, chat)) => {
+                Ok((tier, chat, team)) => {
                     let model = model_of(&ctx.config.routing, tier).to_string();
                     if model.is_empty() {
                         Err(crate::Error::Invalid(format!(
@@ -436,7 +573,7 @@ pub async fn begin(
                             tier.as_str()
                         )))
                     } else {
-                        Ok((Seat::Tier(tier), model, chat))
+                        Ok((Seat::Tier(tier), model, chat, team))
                     }
                 }
                 Err(e) => Err(e),
@@ -444,10 +581,11 @@ pub async fn begin(
         }
     };
     match picked {
-        Ok((seat, model, chat)) => {
+        Ok((seat, model, chat, team)) => {
             b.seat = seat;
             b.model = model;
             b.chat = chat;
+            b.team = team;
             Ok(Some(b))
         }
         Err(e) => {

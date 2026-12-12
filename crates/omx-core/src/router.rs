@@ -18,6 +18,7 @@ use crate::config::{CONDUCTOR_OFF, Routing, Thinking};
 use crate::llm::{CallOptions, ChatRequest, LlmError, Message, Provider, Usage, provider_of};
 use crate::providers::{Cooldowns, classify};
 use crate::security::SecretMask;
+pub use crate::team::Team;
 use crate::{Error, Result};
 
 pub const CONDUCTOR_TIMEOUT: Duration = Duration::from_secs(10);
@@ -66,6 +67,9 @@ pub struct RouteDecision {
     /// The Conductor called it conversation: answer in the chat, no agent.
     /// (Its tier is Simple.)
     pub chat: bool,
+    /// The Conductor thinks a team would do this task better (split into
+    /// parts, or a pair). Solo when it didn't answer or it is conversation.
+    pub team: Team,
 }
 
 /// The Conductor's system prompt, verbatim from Optimux (no skills, no plan mode).
@@ -81,7 +85,15 @@ pub const ROUTER_PROMPT: &str = concat!(
     "complex: multi-step tasks; changes across several files; refactoring; architecture or design work; ",
     "debugging that needs investigation; writing a feature with tests; and any request where the user asks ",
     "for the complex or strong model, or for deeper or harder thinking.\n\n",
-    r#"Reply with only JSON: {"complexity": "chat"}, {"complexity": "simple"} or {"complexity": "complex"}."#,
+    "For a simple or complex task you may add \"team\" when several agents at once would do it better:\n",
+    "split: it has two or more independent parts that change different files and can be done at the same time ",
+    "(e.g. 'add tests for pricing.rs, router.rs and usage.rs', 'do the steps of that plan in parallel'), or the ",
+    "user asks for parallel or several agents.\n",
+    "pair: one complex change that is risky (security, data, concurrency, the core of the app) where a second ",
+    "agent reviewing it at the same time would catch mistakes, or the user asks for a pair or a reviewer.\n",
+    "Leave \"team\" out for everything else; most tasks need one agent.\n\n",
+    r#"Reply with only JSON: {"complexity": "chat"}, {"complexity": "simple"} or {"complexity": "complex"}, "#,
+    r#"with "team": "split" or "pair" added when it helps (e.g. {"complexity": "complex", "team": "split"})."#,
 );
 
 pub fn conductor_messages(prompt: &str) -> Vec<Message> {
@@ -107,6 +119,12 @@ pub fn parse_complexity(content: &str) -> Option<Tier> {
 
 /// The tier, and whether it is conversation ("chat", on the simple tier).
 pub fn parse_route(content: &str) -> Option<(Tier, bool)> {
+    parse_decision(content).map(|(t, chat, _)| (t, chat))
+}
+
+/// The tier, whether it is conversation, and the team it asked for
+/// (Solo for conversation, a missing or unknown "team").
+pub fn parse_decision(content: &str) -> Option<(Tier, bool, Team)> {
     let mut clean = strip_markdown(content);
     if let (Some(start), Some(end)) = (clean.find('{'), clean.rfind('}'))
         && start < end
@@ -114,11 +132,16 @@ pub fn parse_route(content: &str) -> Option<(Tier, bool)> {
         clean = &clean[start..=end];
     }
     let data: serde_json::Value = serde_json::from_str(clean).ok()?;
-    Some(match data.get("complexity").and_then(|v| v.as_str()) {
+    let (tier, chat) = match data.get("complexity").and_then(|v| v.as_str()) {
         Some("complex") => (Tier::Complex, false),
         Some("chat") => (Tier::Simple, true),
         _ => (Tier::Simple, false),
-    })
+    };
+    let team = match data.get("team").and_then(|v| v.as_str()) {
+        Some(t) if !chat => Team::parse(&t.trim().to_lowercase()).unwrap_or_default(),
+        _ => Team::Solo,
+    };
+    Some((tier, chat, team))
 }
 
 fn bare_name(model: &str) -> String {
@@ -219,6 +242,7 @@ pub async fn route(
         ms: 0,
         note,
         chat: false,
+        team: Team::Solo,
     };
     if model == CONDUCTOR_OFF {
         return Ok(skip(String::new()));
@@ -251,10 +275,10 @@ pub async fn route(
     let ms = started.elapsed().as_millis() as u64;
     Ok(match result {
         Ok(c) => {
-            let ((tier, chat), note) = match parse_route(&c.text) {
+            let ((tier, chat, team), note) = match parse_decision(&c.text) {
                 Some(r) => (r, String::new()),
                 None => (
-                    (Tier::Simple, false),
+                    (Tier::Simple, false, Team::Solo),
                     "its answer wasn't the JSON it was asked for".to_string(),
                 ),
             };
@@ -265,6 +289,7 @@ pub async fn route(
                 ms,
                 note,
                 chat,
+                team,
             }
         }
         Err(e) => RouteDecision {
@@ -274,6 +299,7 @@ pub async fn route(
             ms,
             note: failure_note(cooldowns, model, &e),
             chat: false,
+            team: Team::Solo,
         },
     })
 }
@@ -347,6 +373,26 @@ mod tests {
         assert_eq!(
             parse_route(r#"{"complexity": "tool"}"#),
             Some((Tier::Simple, false))
+        );
+    }
+
+    #[test]
+    fn the_conductor_may_ask_for_a_team() {
+        for (content, team) in [
+            (r#"{"complexity": "complex", "team": "split"}"#, Team::Split),
+            (r#"{"complexity": "complex", "team": "Pair"}"#, Team::Pair),
+            (r#"{"complexity": "simple", "team": "split"}"#, Team::Split),
+            (r#"{"complexity": "complex"}"#, Team::Solo),
+            (r#"{"complexity": "complex", "team": "crowd"}"#, Team::Solo),
+            (r#"{"complexity": "complex", "team": 3}"#, Team::Solo),
+            // conversation never starts a team
+            (r#"{"complexity": "chat", "team": "split"}"#, Team::Solo),
+        ] {
+            assert_eq!(parse_decision(content).unwrap().2, team, "{content}");
+        }
+        assert_eq!(
+            parse_decision(r#"{"complexity": "complex", "team": "pair"}"#),
+            Some((Tier::Complex, false, Team::Pair))
         );
     }
 

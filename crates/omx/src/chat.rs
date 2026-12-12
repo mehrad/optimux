@@ -14,7 +14,9 @@ use omx_core::background::AgentEnv;
 use omx_core::llm::genai_provider::GenaiProvider;
 use omx_core::llm::{Message, Provider};
 use omx_core::providers::{Cooldowns, RETRY_DELAY};
+use omx_core::router::Tier;
 use omx_core::security::SecretMask;
+use omx_core::team::{self, Team};
 use omx_core::tiers::{self, Session};
 use omx_core::tools::{Answer, Ask, Event, LimitChoice, ToolEnv, Ui, bash};
 use omx_core::{memory, usage};
@@ -92,6 +94,11 @@ pub const COMMANDS: &[Command] = &[
         what: "read-only commands (ls, cat, grep…) go ahead without asking",
     },
     Command {
+        name: "/mode teams",
+        args: "on|off",
+        what: "the Conductor may split a task across agents or start a pair",
+    },
+    Command {
         name: "/agents",
         args: "",
         what: "the background agents of this chat",
@@ -110,6 +117,11 @@ pub const COMMANDS: &[Command] = &[
         name: "/pair",
         args: "[agent agent…] <task>",
         what: "run a task on two named agents at once: one changes, one reviews",
+    },
+    Command {
+        name: "/split",
+        args: "[task]",
+        what: "split a task (or the latest plan in the chat) across agents at once",
     },
     Command {
         name: "/compare",
@@ -267,6 +279,78 @@ impl Style {
     fn green(&self, s: &str) -> String {
         self.paint("32", s)
     }
+    /// A team starting: bold magenta, so it can't be missed.
+    fn team(&self, s: &str) -> String {
+        self.paint("1;35", s)
+    }
+    /// An agent's row in a team announcement, in its tier's color.
+    fn tier(&self, role: &str, s: &str) -> String {
+        if role == "simple" {
+            self.paint("36", s)
+        } else {
+            self.paint("33", s)
+        }
+    }
+}
+
+/// How the agents of one request work together.
+enum Kind {
+    Solo,
+    /// The first changes, the others review read-only.
+    Pair,
+    /// One agent per part.
+    Split(Vec<omx_core::team::Part>),
+}
+
+/// The headline of a team announcement: who started it, and why.
+fn team_headline(kind: &Kind, why: Why, n: usize) -> String {
+    match kind {
+        Kind::Split(_) if why == Why::Conductor => format!(
+            "◆ Team: the Conductor split this task into {n} independent parts, so {n} agents work on it at once."
+        ),
+        Kind::Split(_) => {
+            format!("◆ Team: split into {n} parts, so {n} agents work on it at once.")
+        }
+        Kind::Pair => match why {
+            Why::Conductor => {
+                "◆ Team: the Conductor sees a risky change, so a pair takes it: one changes, one reviews."
+                    .to_string()
+            }
+            Why::Setting => {
+                "◆ Team: a pair (settings.pair) takes this complex task: one changes, the others review."
+                    .to_string()
+            }
+            Why::Asked => {
+                "◆ Team: a pair takes this task: one changes, the others review.".to_string()
+            }
+        },
+        Kind::Solo => String::new(),
+    }
+}
+
+/// The last line of a team announcement: how to follow and stop them.
+fn team_footer(ids: &[u32], why: Why) -> String {
+    let list: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+    let mut s = format!(
+        "   They work at the same time and report here. /agents lists them, /compare {} shows their reports \
+         together, /stop all stops them.",
+        list.join(" ")
+    );
+    if why == Why::Conductor {
+        s.push_str(" /mode teams off: one agent per task.");
+    }
+    s
+}
+
+/// Who asked for a team.
+#[derive(Clone, Copy, PartialEq)]
+enum Why {
+    /// The Conductor, on its own (settings.auto_team).
+    Conductor,
+    /// The user: /split or /pair.
+    Asked,
+    /// settings.pair.
+    Setting,
 }
 
 /// Reads answers from stdin; prints events to stdout.
@@ -905,6 +989,8 @@ pub async fn run(app: &mut App) -> Result<()> {
         }
         // `/pair`: the named agents and the task
         let mut pair: Option<(Vec<(String, String)>, String)> = None;
+        // `/split [task]`: the task ("" = take it from the conversation)
+        let mut split: Option<String> = None;
         let (cmd, arg) = line
             .split_once(char::is_whitespace)
             .map(|(c, a)| (c, a.trim()))
@@ -980,26 +1066,28 @@ pub async fn run(app: &mut App) -> Result<()> {
                         s.auto_read = *v == "on";
                         true
                     }
-                    [level] => {
-                        match Autonomy::parse(level) {
-                            Some(a) => {
-                                s.autonomy = a;
-                                true
-                            }
-                            None => {
-                                println!(
-                                "{}",
-                                style.warn("Use /mode supervised|checkpointed|auto or /mode reads on|off.")
-                            );
-                                continue;
-                            }
-                        }
+                    ["teams", v] if matches!(*v, "on" | "off") => {
+                        s.auto_team = *v == "on";
+                        true
                     }
+                    [level] => match Autonomy::parse(level) {
+                        Some(a) => {
+                            s.autonomy = a;
+                            true
+                        }
+                        None => {
+                            println!(
+                                "{}",
+                                style.warn("Use /mode supervised|checkpointed|auto, /mode reads on|off or /mode teams on|off.")
+                            );
+                            continue;
+                        }
+                    },
                     _ => {
                         println!(
                             "{}",
                             style.warn(
-                                "Use /mode supervised|checkpointed|auto or /mode reads on|off."
+                                "Use /mode supervised|checkpointed|auto, /mode reads on|off or /mode teams on|off."
                             )
                         );
                         continue;
@@ -1030,6 +1118,17 @@ pub async fn run(app: &mut App) -> Result<()> {
                             "go ahead without asking (/mode reads off to ask)"
                         } else {
                             "ask like the rest (/mode reads on to let them go ahead)"
+                        }
+                    ))
+                );
+                println!(
+                    "{}",
+                    style.dim(&format!(
+                        "· Teams: {}.",
+                        if s.auto_team {
+                            "the Conductor may split a task across agents or start a pair, and says so (/mode teams off for one agent per task)"
+                        } else {
+                            "one agent per task; /split and /pair still work (/mode teams on lets the Conductor start them)"
                         }
                     ))
                 );
@@ -1084,6 +1183,16 @@ pub async fn run(app: &mut App) -> Result<()> {
                         continue;
                     }
                 }
+            }
+            "/split" => {
+                if !(editor_on && config.settings.background_agents) {
+                    println!(
+                        "{}",
+                        style.warn("/split runs background agents: it needs a terminal and settings.background_agents on.")
+                    );
+                    continue;
+                }
+                split = Some(arg.to_string());
             }
             "/usage" => {
                 crate::usage_cmd::run(app, arg == "project")?;
@@ -1290,7 +1399,7 @@ pub async fn run(app: &mut App) -> Result<()> {
             session.tier = None;
         }
         hub.drain();
-        let (task, begs) = if let Some((profiles, task)) = pair {
+        let (task, begs, kind, why) = if let Some((profiles, task)) = pair {
             // a pair skips the Conductor: the user picked the models
             let mut begs = Vec::new();
             for (name, model) in &profiles {
@@ -1303,15 +1412,26 @@ pub async fn run(app: &mut App) -> Result<()> {
                     }
                 }
             }
-            (task, begs)
+            (task, begs, Kind::Pair, Why::Asked)
         } else {
-            let begun = match tiers::begin(&ctx, &mut app.store, &mut ui, &mut session, &line).await
-            {
-                Ok(Some(b)) => b,
-                Ok(None) => continue,
-                Err(e) => {
-                    println!("{}", style.red(&format!("Error: {e}")));
-                    continue;
+            let begun = if let Some(task) = &split {
+                // /split skips the Conductor: the user asked for it. The
+                // planner's cost goes on the first part's task.
+                match tiers::begin_tier(&ctx, &mut app.store, &session, task, Tier::Complex) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        println!("{}", style.red(&format!("Error: {e}")));
+                        continue;
+                    }
+                }
+            } else {
+                match tiers::begin(&ctx, &mut app.store, &mut ui, &mut session, &line).await {
+                    Ok(Some(b)) => b,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        println!("{}", style.red(&format!("Error: {e}")));
+                        continue;
+                    }
                 }
             };
             if begun.chat {
@@ -1326,40 +1446,146 @@ pub async fn run(app: &mut App) -> Result<()> {
                 }
                 continue;
             }
+            let task = split.clone().unwrap_or_else(|| line.clone());
+            // the team: asked for with /split, else the Conductor's call
+            // when automatic teams are on
+            let (team, mut why) = if split.is_some() {
+                (Team::Split, Why::Asked)
+            } else if config.settings.auto_team {
+                (begun.team, Why::Conductor)
+            } else {
+                (Team::Solo, Why::Conductor)
+            };
             let mut begs = vec![begun];
-            // settings.pair: a complex task runs on the pair (validated on load)
-            let profiles = config
-                .pair_profiles(&config.settings.pair)
-                .unwrap_or_default();
-            if begs[0].role() == "complex" && !profiles.is_empty() {
-                let (first, rest) = profiles.split_first().expect("a pair has two");
-                begs[0].assign(&first.0, &first.1);
-                for (name, model) in rest {
-                    match tiers::begin_named(&ctx, &mut app.store, &session, &line, name, model) {
-                        Ok(b) => begs.push(b),
+            let mut kind = Kind::Solo;
+            if team == Team::Split {
+                let planner = tiers::planner_model(&config.routing, &cooldowns);
+                println!(
+                    "{}",
+                    style.team(&format!(
+                        "◆ {} planning the parts with {}…",
+                        if why == Why::Conductor {
+                            "The Conductor sees independent parts in this task:"
+                        } else {
+                            "Split:"
+                        },
+                        short_model(planner)
+                    ))
+                );
+                let context = team::context(&session.history, &hub.roster(None));
+                match tiers::plan_split(&ctx, &mut app.store, &mut begs[0], &task, &context).await {
+                    Ok(parts) => {
+                        let (first, rest) = parts.split_first().expect("a plan has two parts");
+                        begs[0].reassign(&first.task, first.tier, &config.routing);
+                        let mut kept = vec![first.clone()];
+                        for p in rest {
+                            match tiers::begin_tier(&ctx, &mut app.store, &session, &p.task, p.tier)
+                            {
+                                Ok(b) => {
+                                    begs.push(b);
+                                    kept.push(p.clone());
+                                }
+                                Err(e) => println!("{}", style.red(&format!("Error: {e}"))),
+                            }
+                        }
+                        if kept.len() > 1 {
+                            kind = Kind::Split(kept);
+                        }
+                    }
+                    Err(no) if task.trim().is_empty() => {
+                        // nothing to run alone
+                        println!(
+                            "{}",
+                            style.warn(&format!(
+                                "· No split: the planner says {no}. Say what to split: /split <task>."
+                            ))
+                        );
+                        if let Err(e) = tiers::mark_stopped(&app.store, begs[0].task_id()) {
+                            println!("{}", style.red(&format!("Error: {e}")));
+                        }
+                        continue;
+                    }
+                    Err(no) => println!(
+                        "{}",
+                        style.warn(&format!(
+                            "· No split: the planner says {no}. One agent does the whole task."
+                        ))
+                    ),
+                }
+            }
+            if matches!(kind, Kind::Solo) && begs[0].role() == "complex" {
+                // settings.pair: a complex task runs on the pair (validated on load)
+                let profiles = config
+                    .pair_profiles(&config.settings.pair)
+                    .unwrap_or_default();
+                if let Some((first, rest)) = profiles.split_first() {
+                    begs[0].assign(&first.0, &first.1);
+                    for (name, model) in rest {
+                        match tiers::begin_named(&ctx, &mut app.store, &session, &task, name, model)
+                        {
+                            Ok(b) => begs.push(b),
+                            Err(e) => println!("{}", style.red(&format!("Error: {e}"))),
+                        }
+                    }
+                    kind = Kind::Pair;
+                    if team != Team::Pair {
+                        why = Why::Setting;
+                    }
+                } else if team == Team::Pair {
+                    // no named agents: the Simple model reviews, read-only
+                    match tiers::begin_tier(&ctx, &mut app.store, &session, &task, Tier::Simple) {
+                        Ok(b) => {
+                            begs.push(b);
+                            kind = Kind::Pair;
+                        }
                         Err(e) => println!("{}", style.red(&format!("Error: {e}"))),
                     }
                 }
             }
-            (line.clone(), begs)
+            if begs.len() < 2 {
+                kind = Kind::Solo;
+            }
+            (task, begs, kind, why)
         };
         if begs.is_empty() {
             continue;
         }
         let first = hub.next_id();
+        let ids: Vec<u32> = (0..begs.len()).map(|i| first + i as u32).collect();
         let names: Vec<(u32, String)> = begs
             .iter()
-            .enumerate()
-            .map(|(i, b)| (first + i as u32, b.agent_name().unwrap_or("").to_string()))
+            .zip(&ids)
+            .map(|(b, id)| (*id, b.agent_name().unwrap_or(b.role()).to_string()))
             .collect();
-        let paired = begs.len() > 1;
+        let teamed = !matches!(kind, Kind::Solo);
+        if teamed {
+            println!("{}", style.team(&team_headline(&kind, why, begs.len())));
+        }
         let mut started = Vec::new();
         for (i, mut b) in begs.into_iter().enumerate() {
             let id = hub.next_id();
             b.work = hub.agent_work(id);
-            if paired {
-                b.review = i > 0;
-                b.work.push_str(&pair_note(i, &names));
+            let mut what = String::from("works on it");
+            let mut files = String::new();
+            match &kind {
+                Kind::Solo => {}
+                Kind::Pair => {
+                    b.review = i > 0;
+                    b.work.push_str(&pair_note(i, &names));
+                    what = if i == 0 {
+                        "makes the changes"
+                    } else {
+                        "reviews (read-only)"
+                    }
+                    .into();
+                }
+                Kind::Split(parts) => {
+                    b.work.push_str(&team::part_note(&task, i, parts, &ids));
+                    what.clone_from(&parts[i].title);
+                    if !parts[i].files.is_empty() {
+                        files = format!("  [{}]", parts[i].files.join(", "));
+                    }
+                }
             }
             let (role, model) = (b.role().to_string(), b.model().to_string());
             let agent_env = AgentEnv {
@@ -1375,42 +1601,58 @@ pub async fn run(app: &mut App) -> Result<()> {
                 retry_delay: RETRY_DELAY,
             };
             hub.start(agent_env, session.clone(), b);
-            let what = if !paired {
-                "works on it"
-            } else if i == 0 {
-                "makes the changes"
+            if teamed {
+                println!(
+                    "{}",
+                    style.tier(
+                        &role,
+                        &format!("   #{id} {role} · {} · {what}{files}", short_model(&model))
+                    )
+                );
             } else {
-                "reviews (read-only)"
-            };
-            println!(
-                "{}",
-                style.dim(&format!(
-                    "· Agent #{id} ({role}, {}) {what} in the background. Keep chatting; it reports here.",
-                    short_model(&model)
-                ))
-            );
-            started.push(format!("#{id} on {model} ({role})"));
+                println!(
+                    "{}",
+                    style.dim(&format!(
+                        "· Agent #{id} ({role}, {}) works on it in the background. Keep chatting; it reports here.",
+                        short_model(&model)
+                    ))
+                );
+            }
+            started.push(if teamed {
+                format!("#{id} on {model} ({role}): {what}")
+            } else {
+                format!("#{id} on {model} ({role})")
+            });
         }
-        if paired {
-            println!(
-                "{}",
-                style.dim(&format!(
-                    "· /compare {} shows their reports together when they are done.",
-                    names
-                        .iter()
-                        .map(|(id, _)| id.to_string())
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                ))
-            );
+        if teamed {
+            println!("{}", style.dim(&team_footer(&ids, why)));
         }
         // the conversation says what happened, so a follow-up has context
-        session.history.push(Message::user(task));
-        session.history.push(Message::assistant(format!(
-            "(Agent {} took this on in the background. Reports will be in my instructions when they are \
-             done.)",
-            started.join(" and agent ")
-        )));
+        session
+            .history
+            .push(Message::user(if task.trim().is_empty() {
+                line.clone()
+            } else {
+                task
+            }));
+        session.history.push(Message::assistant(match &kind {
+            Kind::Solo => format!(
+                "(Agent {} took this on in the background. Reports will be in my instructions when they are \
+                 done.)",
+                started.join(" and agent ")
+            ),
+            Kind::Pair => format!(
+                "(A pair took this on in the background: agent {}. Reports will be in my instructions when they \
+                 are done.)",
+                started.join("; agent ")
+            ),
+            Kind::Split(_) => format!(
+                "(The task was split into {} parts, one background agent each: agent {}. Reports will be in my \
+                 instructions when they are done.)",
+                started.len(),
+                started.join("; agent ")
+            ),
+        }));
     }
     let stopped = hub.stop_all();
     stop_agents(app, &stopped);
@@ -1507,6 +1749,23 @@ model = "openai/gpt-5.5"
         .unwrap();
         let (p, task) = parse_pair("fix it", &c).unwrap();
         assert_eq!((p[0].0.as_str(), task.as_str()), ("gpt", "fix it"));
+    }
+
+    #[test]
+    fn a_team_is_announced_with_who_started_it() {
+        let split = Kind::Split(Vec::new());
+        assert!(
+            team_headline(&split, Why::Conductor, 3)
+                .contains("the Conductor split this task into 3")
+        );
+        assert!(!team_headline(&split, Why::Asked, 2).contains("Conductor"));
+        assert!(team_headline(&Kind::Pair, Why::Conductor, 2).contains("risky change"));
+        assert!(team_headline(&Kind::Pair, Why::Setting, 2).contains("settings.pair"));
+        assert!(team_headline(&Kind::Solo, Why::Asked, 1).is_empty());
+        // only a team the Conductor started says how to turn it off
+        assert!(team_footer(&[6, 7], Why::Conductor).contains("/compare 6 7"));
+        assert!(team_footer(&[6, 7], Why::Conductor).contains("/mode teams off"));
+        assert!(!team_footer(&[6, 7], Why::Asked).contains("/mode teams"));
     }
 
     #[test]
