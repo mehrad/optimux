@@ -169,10 +169,15 @@ fn cost_section(r: &Report, width: usize, pal: &Palette) -> Vec<String> {
     }
     let labels: Vec<String> = r.daily.iter().map(|d| short_date(&d.date)).collect();
     let measured = r.daily.iter().any(|d| d.reference > 0.0);
+    let spent_name = if r.daily.iter().any(|d| d.unpriced > 0) {
+        "spent (calls with a known price)"
+    } else {
+        "spent"
+    };
     let series = if measured {
         vec![
             Series {
-                name: "spent".into(),
+                name: spent_name.into(),
                 values: r.daily.iter().map(|d| d.spent).collect(),
                 color: Color::Blue,
             },
@@ -201,7 +206,13 @@ fn cost_section(r: &Report, width: usize, pal: &Palette) -> Vec<String> {
     }
     out.push(String::new());
     let total_cost: f64 = r.daily.iter().map(|d| d.cost).sum();
-    let mut line = format!("  Spent {} over {} calls", money(total_cost), calls);
+    let unpriced: u64 = r.unpriced.values().sum();
+    let mut line = format!(
+        "  Spent {}{} over {} calls",
+        money(total_cost),
+        if unpriced > 0 { "+" } else { "" },
+        calls
+    );
     if r.reference > 0.0 {
         line.push_str(&format!(
             "  ·  all on Complex: {}  ·  saved {} ({:.0}%)",
@@ -211,6 +222,29 @@ fn cost_section(r: &Report, width: usize, pal: &Palette) -> Vec<String> {
         ));
     }
     out.push(line);
+    if unpriced > 0 {
+        let models: Vec<String> = r
+            .unpriced
+            .iter()
+            .map(|(m, n)| format!("{m} ({n})"))
+            .collect();
+        out.push(pal.paint(
+            Color::Orange,
+            &format!(
+                "  ! {unpriced} {} no known price, so the chart and totals leave {} out: {}",
+                if unpriced == 1 {
+                    "call has"
+                } else {
+                    "calls have"
+                },
+                if unpriced == 1 { "it" } else { "them" },
+                models.join(", ")
+            ),
+        ));
+        out.push(pal.dim(
+            "    Set input_cost_per_mtok and output_cost_per_mtok for the model in config.toml; past calls get priced too.",
+        ));
+    }
     let subscription: u64 = r
         .by_model
         .iter()
@@ -252,7 +286,17 @@ fn cost_section(r: &Report, width: usize, pal: &Palette) -> Vec<String> {
             .map(|(i, (m, (n, cost)))| Bar {
                 label: clip(m, 36),
                 value: *cost,
-                text: format!("{} · {n} calls", money(*cost)),
+                text: {
+                    let calls = format!("{n} call{}", if *n == 1 { "" } else { "s" });
+                    match r.unpriced.get(*m) {
+                        _ if omx_core::pricing::is_subscription(m) => {
+                            format!("plan allowance · {calls}")
+                        }
+                        Some(u) if *u == *n => format!("price unknown · {calls}"),
+                        Some(u) => format!("{}+ · {calls} ({u} without a price)", money(*cost)),
+                        None => format!("{} · {calls}", money(*cost)),
+                    }
+                },
                 color: Color::SERIES[i % Color::SERIES.len()],
             })
             .collect();

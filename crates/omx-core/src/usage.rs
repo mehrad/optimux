@@ -115,8 +115,9 @@ pub fn record(store: &Store, config: &Config, call: &Call<'_>) -> Result<Entry> 
 pub fn insert(store: &Store, e: &Entry) -> Result<()> {
     store.conn().execute(
         "INSERT INTO usage (ts, session, project, task_id, role, model, prompt_tokens, completion_tokens,
-             cached_tokens, reasoning_tokens, cost, duration_ms, estimated, ref_model, ref_cost)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+             cached_tokens, reasoning_tokens, cost, duration_ms, estimated, ref_model, ref_cost,
+             write_tokens)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         params![
             e.ts,
             e.session,
@@ -133,6 +134,7 @@ pub fn insert(store: &Store, e: &Entry) -> Result<()> {
             e.estimated as i64,
             e.ref_model,
             e.ref_cost,
+            e.usage.cache_write_tokens as i64,
         ],
     )?;
     Ok(())
@@ -142,7 +144,7 @@ pub fn insert(store: &Store, e: &Entry) -> Result<()> {
 pub fn read_entries(store: &Store, project: Option<&str>, since: f64) -> Result<Vec<Entry>> {
     let mut stmt = store.conn().prepare(
         "SELECT ts, session, project, task_id, role, model, prompt_tokens, completion_tokens, cached_tokens,
-                reasoning_tokens, cost, duration_ms, estimated, ref_model, ref_cost
+                reasoning_tokens, cost, duration_ms, estimated, ref_model, ref_cost, write_tokens
          FROM usage WHERE ts >= ?1 AND (?2 IS NULL OR project = ?2) ORDER BY ts, id",
     )?;
     let rows = stmt.query_map(params![since, project], |r| {
@@ -161,7 +163,7 @@ pub fn read_entries(store: &Store, project: Option<&str>, since: f64) -> Result<
                 completion_tokens: n(7)?,
                 cached_tokens: n(8)?,
                 reasoning_tokens: n(9)?,
-                cache_write_tokens: 0,
+                cache_write_tokens: n(15)?,
             },
             cost: r.get(10)?,
             duration_ms: r.get::<_, Option<i64>>(11)?.map(|d| d.max(0) as u64),
@@ -171,6 +173,87 @@ pub fn read_entries(store: &Store, project: Option<&str>, since: f64) -> Result<
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Price the stored calls that have no cost (or no reference cost) yet,
+/// with the prices `config` knows now: a model priced after its calls (a
+/// price set in config.toml, or added to the bundled list) gets its past
+/// calls priced too. Tasks with such calls get their cost summed again.
+/// Calls stored before cache writes were saved count those as fresh input.
+/// Returns the calls priced.
+pub fn reprice(store: &Store, config: &Config) -> Result<usize> {
+    let conn = store.conn();
+    let mut stmt = conn.prepare(
+        "SELECT id, task_id, role, model, prompt_tokens, completion_tokens, cached_tokens,
+                reasoning_tokens, write_tokens, cost, ref_model, ref_cost
+         FROM usage WHERE cost IS NULL OR (ref_cost IS NULL AND ref_model IS NOT NULL)",
+    )?;
+    type Row = (
+        i64,
+        Option<String>,
+        String,
+        String,
+        Usage,
+        Option<f64>,
+        Option<String>,
+        Option<f64>,
+    );
+    let rows: Vec<Row> = stmt
+        .query_map([], |r| {
+            let n = |i: usize| -> rusqlite::Result<u64> {
+                Ok(r.get::<_, Option<i64>>(i)?.unwrap_or(0).max(0) as u64)
+            };
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                Usage {
+                    prompt_tokens: n(4)?,
+                    completion_tokens: n(5)?,
+                    cached_tokens: n(6)?,
+                    reasoning_tokens: n(7)?,
+                    cache_write_tokens: n(8)?,
+                },
+                r.get(9)?,
+                r.get(10)?,
+                r.get(11)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    drop(stmt);
+    let mut priced = 0;
+    let mut tasks = std::collections::BTreeSet::new();
+    for (id, task_id, role, model, usage, cost, ref_model, ref_cost) in rows {
+        let new_cost = cost.or_else(|| pricing::cost_for(config, &model, &usage));
+        let new_ref = match (&ref_model, ref_cost) {
+            (Some(m), None) => reference_cost(config, &role, &usage, m),
+            _ => ref_cost,
+        };
+        if new_cost == cost && new_ref == ref_cost {
+            continue;
+        }
+        conn.execute(
+            "UPDATE usage SET cost = ?2, ref_cost = ?3 WHERE id = ?1",
+            params![id, new_cost, new_ref],
+        )?;
+        if cost.is_none() && new_cost.is_some() {
+            priced += 1;
+            if let Some(t) = task_id {
+                tasks.insert(t);
+            }
+        }
+    }
+    for t in tasks {
+        conn.execute(
+            "UPDATE tasks SET
+                cost = (SELECT SUM(cost) FROM usage WHERE task_id = ?1),
+                calls_without_cost = (SELECT COUNT(*) FROM usage WHERE task_id = ?1 AND cost IS NULL)
+             WHERE id = ?1",
+            params![t],
+        )?;
+    }
+    Ok(priced)
 }
 
 /// A model that got stuck and handed over: its calls in this request would
@@ -464,6 +547,58 @@ mod tests {
         assert_eq!(stored.len(), 5);
         assert_eq!(stored[0], e);
         assert_eq!(read_entries(&store, Some("alpha"), 0.0).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn cache_writes_are_stored() {
+        let store = Store::open_in_memory().unwrap();
+        let mut c = call("simple", "cheap", "");
+        c.usage.cache_write_tokens = 2_000;
+        record(&store, &priced(), &c).unwrap();
+        let stored = read_entries(&store, None, 0.0).unwrap();
+        assert_eq!(stored[0].usage.cache_write_tokens, 2_000);
+    }
+
+    #[test]
+    fn reprice_prices_past_calls_once_a_price_is_known() {
+        let store = Store::open_in_memory().unwrap();
+        let mut before = priced();
+        before.models.remove("strong");
+        store
+            .conn()
+            .execute(
+                "INSERT INTO tasks (id, ts, cost, calls_without_cost) VALUES ('t1', 0, 0.00104, 1)",
+                [],
+            )
+            .unwrap();
+        let mut a = call("simple", "cheap", "");
+        a.task_id = Some("t1");
+        let mut b = call("complex", "strong", "");
+        b.task_id = Some("t1");
+        let a = record(&store, &before, &a).unwrap();
+        let b = record(&store, &before, &b).unwrap();
+        assert!(b.cost.is_none() && a.ref_cost.is_none());
+        // still no price: nothing changes
+        assert_eq!(reprice(&store, &before).unwrap(), 0);
+
+        let after = priced();
+        assert_eq!(reprice(&store, &after).unwrap(), 1);
+        let stored = read_entries(&store, None, 0.0).unwrap();
+        approx(stored[0].cost.unwrap(), 0.00104);
+        approx(stored[0].ref_cost.unwrap(), 0.0342);
+        approx(stored[1].cost.unwrap(), 0.0342);
+        approx(stored[1].ref_cost.unwrap(), 0.0342);
+        let (cost, unpriced): (f64, i64) = store
+            .conn()
+            .query_row(
+                "SELECT cost, calls_without_cost FROM tasks WHERE id = 't1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        approx(cost, 0.00104 + 0.0342);
+        assert_eq!(unpriced, 0);
+        assert_eq!(reprice(&store, &after).unwrap(), 0);
     }
 
     #[test]

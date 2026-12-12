@@ -117,6 +117,8 @@ pub struct Day {
     pub calls: u64,
     /// Calls with a known price.
     pub cost: f64,
+    /// Calls with no known API price (plan allowance aside): `cost` leaves them out.
+    pub unpriced: u64,
     /// Of the calls savings can measure: what they cost, and what they
     /// would have cost on the reference (Complex) model.
     pub spent: f64,
@@ -160,7 +162,11 @@ pub fn daily(config: &Config, entries: &[Entry], days: u32, now: f64) -> Vec<Day
         if let Some(i) = index(e.ts) {
             let day = &mut out[i];
             day.calls += 1;
-            day.cost += e.cost.unwrap_or(0.0);
+            match e.cost {
+                Some(c) => day.cost += c,
+                None if !crate::pricing::is_subscription(&e.model) => day.unpriced += 1,
+                None => {}
+            }
             *day.by_role.entry(e.role.clone()).or_default() += 1;
         }
     }
@@ -182,6 +188,9 @@ pub struct Report {
     pub daily: Vec<Day>,
     /// Calls and cost over the period by model.
     pub by_model: BTreeMap<String, (u64, f64)>,
+    /// Calls with no known API price, by model (plan allowance aside): the
+    /// costs above leave them out.
+    pub unpriced: BTreeMap<String, u64>,
     pub spent: f64,
     pub reference: f64,
     /// Benchmark runs in the period, oldest first.
@@ -214,10 +223,14 @@ pub fn build(
         .unwrap_or(now - days as f64 * 86400.0);
     let entries = usage::read_entries(store, project, since)?;
     let mut by_model: BTreeMap<String, (u64, f64)> = BTreeMap::new();
+    let mut unpriced: BTreeMap<String, u64> = BTreeMap::new();
     for e in &entries {
         let m = by_model.entry(e.model.clone()).or_default();
         m.0 += 1;
         m.1 += e.cost.unwrap_or(0.0);
+        if e.cost.is_none() && !crate::pricing::is_subscription(&e.model) {
+            *unpriced.entry(e.model.clone()).or_default() += 1;
+        }
     }
     let sv = usage::savings(config, &entries);
     Ok(Report {
@@ -225,6 +238,7 @@ pub fn build(
         routing: routing(store, project, since)?,
         daily: daily(config, &entries, days, now),
         by_model,
+        unpriced,
         spent: sv.total.spent,
         reference: sv.total.reference,
         bench_runs: bench::load_runs(store, since)?,
@@ -380,6 +394,8 @@ mod tests {
         let c = priced();
         let now = store::now();
         usage::insert(&s, &entry(&c, now, "simple", "cheap")).unwrap();
+        usage::insert(&s, &entry(&c, now, "simple", "nobody/unpriced")).unwrap();
+        usage::insert(&s, &entry(&c, now, "complex", "codex/gpt-6.3-astra")).unwrap();
         task(&s, "1", now, "simple", Some("simple"), None, "ok");
         let run = bench::Run {
             ts: now,
@@ -394,6 +410,10 @@ mod tests {
         assert_eq!(r.daily.len(), 7);
         assert_eq!(r.routing.tasks, 1);
         assert_eq!(r.by_model["cheap"].0, 1);
+        // a missing price is counted, not taken as $0; plan allowance isn't a missing price
+        assert_eq!(r.unpriced.len(), 1);
+        assert_eq!(r.unpriced["nobody/unpriced"], 1);
+        assert_eq!(r.daily.last().unwrap().unpriced, 1);
         assert!((r.saved() - 9.0).abs() < 1e-9);
         assert_eq!(r.bench_runs.len(), 1);
     }

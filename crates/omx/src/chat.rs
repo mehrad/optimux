@@ -817,7 +817,8 @@ fn cost_line(label: &str, entries: &[usage::Entry]) -> String {
         .sum();
     let n = entries.len();
     let mut s = format!(
-        "{label}: ${cost:.4} over {n} call{}, {tokens} tokens",
+        "{label}: ${cost:.4}{} over {n} call{}, {tokens} tokens",
+        if unknown > 0 { "+" } else { "" },
         if n == 1 { "" } else { "s" }
     );
     if unknown > 0 {

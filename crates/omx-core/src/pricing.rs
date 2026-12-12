@@ -2,7 +2,9 @@
 //!
 //! Prices come from LiteLLM's `model_prices_and_context_window.json` (MIT),
 //! trimmed by `scripts/update-model-prices.py` and built into omx, so no
-//! network is needed. Custom prices in config.toml override it. Local models
+//! network is needed. `data/model_prices_extra.json` prices models the
+//! LiteLLM list doesn't have yet (from the maker's published prices); the
+//! list wins once it has them. Custom prices in config.toml override it. Local models
 //! (Ollama) cost 0. A price that can't be known is `None` (stored as NULL),
 //! never 0, so totals can say how many calls they leave out.
 
@@ -15,6 +17,7 @@ use crate::config::Config;
 use crate::llm::Usage;
 
 const PRICE_LIST: &str = include_str!("../data/model_prices.json");
+const EXTRA_PRICES: &str = include_str!("../data/model_prices_extra.json");
 
 /// One model in the bundled list (USD per token).
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -40,7 +43,14 @@ pub struct ListedModel {
 fn list() -> &'static HashMap<String, ListedModel> {
     static LIST: OnceLock<HashMap<String, ListedModel>> = OnceLock::new();
     LIST.get_or_init(|| {
-        serde_json::from_str(PRICE_LIST).unwrap_or_else(|e| panic!("bundled price list: {e}"))
+        let mut list: HashMap<String, ListedModel> =
+            serde_json::from_str(PRICE_LIST).unwrap_or_else(|e| panic!("bundled price list: {e}"));
+        let extra: HashMap<String, ListedModel> = serde_json::from_str(EXTRA_PRICES)
+            .unwrap_or_else(|e| panic!("bundled extra prices: {e}"));
+        for (model, prices) in extra {
+            list.entry(model).or_insert(prices);
+        }
+        list
     })
 }
 
@@ -212,6 +222,38 @@ mod tests {
         assert!(listed("gemini/gemini-3.6-flash").is_some());
         assert!(listed("openai/gpt-5-mini").is_some());
         assert!(listed("nobody/unknown-model").is_none());
+    }
+
+    #[test]
+    fn extra_prices_cover_models_litellm_lacks() {
+        let c = Config::default();
+        let m = "anthropic/claude-opus-5-5"; // 4.0 in, 0.2 read, 5.0 write, 20.0 out per million
+        assert_eq!(prices_for(&c, m).0, PriceSource::Listed);
+        let u = Usage {
+            prompt_tokens: 3000,
+            completion_tokens: 100,
+            cached_tokens: 1000,
+            cache_write_tokens: 1000,
+            reasoning_tokens: 0,
+        };
+        approx(
+            cost_for(&c, m, &u).unwrap(),
+            (1000.0 * 4.0 + 1000.0 * 0.2 + 1000.0 * 5.0 + 100.0 * 20.0) / 1e6,
+        );
+        for m in [
+            "anthropic/claude-sonnet-5-5",
+            "anthropic/claude-haiku-5-5",
+            "anthropic/claude-fable-5-2",
+        ] {
+            assert_eq!(prices_for(&c, m).0, PriceSource::Listed, "{m}");
+        }
+        // the LiteLLM list wins where it has the model
+        assert_eq!(
+            listed("anthropic/claude-opus-5")
+                .unwrap()
+                .input_cost_per_token,
+            Some(5e-6)
+        );
     }
 
     #[test]
