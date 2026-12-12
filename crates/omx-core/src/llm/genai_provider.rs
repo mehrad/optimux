@@ -371,6 +371,9 @@ pub(crate) fn completion_from_parts(
 #[async_trait]
 impl Provider for GenaiProvider {
     async fn stream(&self, req: &ChatRequest, sink: Sink<'_>) -> Result<Completion, LlmError> {
+        if crate::config::is_retired_chatgpt_model(&req.model) {
+            return Err(LlmError::new(crate::config::CHATGPT_LOGIN_REMOVED));
+        }
         let call = async {
             let target = self.target(&req.model).await?;
             let model_iden = target.model.clone();

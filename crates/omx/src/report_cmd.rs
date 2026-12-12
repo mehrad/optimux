@@ -219,7 +219,7 @@ fn cost_section(r: &Report, width: usize, pal: &Palette) -> Vec<String> {
         .sum();
     if subscription > 0 {
         out.push(format!(
-            "  {subscription} calls used ChatGPT plan allowance."
+            "  {subscription} historical calls used the retired ChatGPT subscription integration."
         ));
     }
     let spark = |values: Vec<f64>| plot::sparkline(&values, pal);

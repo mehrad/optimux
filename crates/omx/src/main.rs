@@ -6,7 +6,6 @@ mod app;
 mod banner;
 mod bench_cmd;
 mod chat;
-mod codex;
 mod editor;
 mod github_cmd;
 mod hint;

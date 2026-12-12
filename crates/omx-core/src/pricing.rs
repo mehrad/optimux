@@ -98,8 +98,9 @@ pub fn is_local(model: &str) -> bool {
     model.starts_with("ollama/") || model.starts_with("ollama_chat/")
 }
 
+/// Billing label for historical rows from the retired integration.
 pub fn is_subscription(model: &str) -> bool {
-    model.starts_with("codex/")
+    crate::config::is_retired_chatgpt_model(model)
 }
 
 /// The prices that apply to `model`, and where they come from.

@@ -224,6 +224,67 @@ fn chat_runs_an_approved_command_and_records_usage() {
 }
 
 #[test]
+fn retired_chatgpt_routing_requires_explicit_setup_and_keeps_history() {
+    let e = setup();
+    write_config(&e.home, "http://127.0.0.1:1");
+    let path = e.home.join("config.toml");
+    let old = config_of(&e).replace(
+        "complex = \"acme/coder-pro\"",
+        "complex = \"codex/old-model\"",
+    ) + "\n[models.\"codex/old-model\"]\n";
+    std::fs::write(&path, &old).unwrap();
+
+    assert!(e.omx(&["usage"], "").status.success());
+    let stopped = e.omx_with(&[], "hello\n", &[("OPENAI_API_KEY", "sk-test-0123456789")]);
+    assert!(!stopped.status.success());
+    assert!(text(&stopped).contains("ChatGPT subscription sign-in has been removed"));
+    assert_eq!(config_of(&e), old);
+
+    ok(&e.omx_with(
+        &["init"],
+        "1\n\n\n\nopenai/gpt-5-mini\n",
+        &[("OPENAI_API_KEY", "sk-test-0123456789")],
+    ));
+    let migrated = config_of(&e);
+    assert!(migrated.contains("complex = \"openai/gpt-5-mini\""));
+    assert!(migrated.contains("simple = \"acme/coder\""));
+    assert!(!migrated.contains("codex/"));
+    assert!(e.omx(&[], "/exit\n").status.success());
+}
+
+#[test]
+fn retired_chatgpt_model_cannot_be_selected_or_used_as_a_project_override() {
+    let e = setup();
+    write_config(&e.home, "http://127.0.0.1:1");
+    let before = config_of(&e);
+    let out = ok(&e.omx(
+        &[],
+        "/model codex/test\n/router complex codex/test\n/exit\n",
+    ));
+    assert_eq!(
+        out.matches("ChatGPT subscription sign-in has been removed")
+            .count(),
+        2
+    );
+    assert_eq!(config_of(&e), before);
+    let result = e.omx(&["bench", "--model", "codex/test", "--yes"], "");
+    assert!(!result.status.success());
+    assert!(text(&result).contains("ChatGPT subscription sign-in has been removed"));
+
+    let project = e.repo.join(".omx");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(
+        project.join("config.toml"),
+        "[routing]\ncomplex = \"codex/test\"\n",
+    )
+    .unwrap();
+    let stopped = e.omx(&[], "hello\n");
+    assert!(!stopped.status.success());
+    assert!(text(&stopped).contains("Choose a replacement in the project config"));
+    assert_eq!(config_of(&e), before);
+}
+
+#[test]
 fn router_commands_change_and_save_the_models() {
     let e = setup();
     write_config(&e.home, "http://127.0.0.1:1");

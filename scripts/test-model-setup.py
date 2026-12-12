@@ -1,4 +1,4 @@
-"""Exercise OMX model setup against a fake App Server and an actual terminal.
+"""Exercise OMX model setup with local fixtures and an actual terminal.
 
 Build with cargo build -p omx. Set OMX_TEST_BIN to test a different binary.
 """
@@ -17,42 +17,6 @@ import tomllib
 from contextlib import contextmanager
 
 BINARY = Path(os.environ.get("OMX_TEST_BIN", "target/debug/omx")).resolve()
-
-FAKE_CODEX = r"""#!/usr/bin/env python3
-import json
-import sys
-import time
-
-def emit(value):
-    print(json.dumps(value), flush=True)
-
-for line in sys.stdin:
-    request = json.loads(line)
-    method = request["method"]
-    if method == "initialize":
-        result = {}
-    elif method == "account/read":
-        result = {"account": {"type": "chatgpt", "planType": "plus"}}
-    elif method == "model/list":
-        result = {"data": [{"model": "gpt-6.3-astra"}, {"model": "gpt-6.2-sol"}]}
-    elif method == "thread/start":
-        result = {"thread": {"id": "thread"}}
-    elif method == "turn/start":
-        emit({"id": request["id"], "result": {"turn": {"id": "turn"}}})
-        time.sleep(0.7)
-        model = request["params"]["model"]
-        text = json.dumps({"complexity": "complex"}) if model == "classifier" else f"Report from {model}"
-        ids = {"threadId": "thread", "turnId": "turn"}
-        emit({"method": "item/completed", "params": dict(ids, item={
-            "type": "agentMessage", "text": json.dumps({"text": text, "tool": "", "arguments": "{}"})
-        })})
-        emit({"method": "turn/completed", "params": dict(ids, turn={"id": "turn", "status": "completed"})})
-        continue
-    else:
-        continue
-    emit({"id": request["id"], "result": result})
-"""
-
 
 class Terminal:
     def __init__(self, master, child):
@@ -142,8 +106,7 @@ def configure(root, columns):
         term.send("\r")
         term.expect("Complex model")
         term.send("j\r")
-        term.expect("ChatGPT model")
-        time.sleep(0.2)
+        term.expect("Installed Ollama model")
         term.send("j\r")
         term.expect("Add model")
         term.send("j\r")
@@ -164,15 +127,15 @@ def configure(root, columns):
 def verify_saved(root, path, columns):
     config = tomllib.loads(path.read_text())
     assert config["routing"] == {
-        "conductor": "off", "simple": "ollama/qwen", "complex": "codex/gpt-6.2-sol"
+        "conductor": "off", "simple": "ollama/qwen", "complex": "ollama/writer"
     }, config["routing"]
     agents = config["groups"]["complex"]["agents"]
     assert [config["agents"][name]["model"] for name in agents] == [
-        "codex/gpt-6.2-sol", "anthropic/claude-opus-5-5",
+        "ollama/writer", "anthropic/claude-opus-5-5",
     ]
     previous = path.read_bytes()
     with terminal(root, columns) as term:
-        term.expect("Writer · codex/gpt-6.2-sol")
+        term.expect("Writer · ollama/writer")
         term.expect("Read-only reviewer · anthropic/claude-opus-5-5")
         term.expect("Each role supports multiple models")
         term.expect("\x1b[?2004h")
@@ -186,38 +149,13 @@ def verify_saved(root, path, columns):
     assert path.read_bytes() == previous
 
 
-def verify_progress(root, path, columns):
-    text = path.read_text().replace('conductor = "off"', 'conductor = "codex/classifier"')
-    path.write_text(text + '\n[models."codex/classifier"]\n')
-    with terminal(root, columns) as term:
-        term.expect("Each role supports multiple models")
-        term.expect("\x1b[?2004h")
-        term.send("test routing\r")
-        term.expect("⠋ Conductor · Routing request")
-        term.expect("⠙ Conductor · Routing request")
-        term.expect("configured models take this task")
-        term.expect("gpt-6.3-astra · reviews (read-only)")
-        term.expect("Report from gpt-6.")
-        term.expect("Report from gpt-6.")
-        term.send("\x04")
-        term.wait_for_exit()
-
-
 for columns in (40, 80, 120):
     with tempfile.TemporaryDirectory(prefix="omx-model-picker-") as directory:
         root = Path(directory)
-        executable = root / "codex"
-        executable.write_text(FAKE_CODEX)
-        executable.chmod(0o700)
         ollama = root / "ollama"
-        ollama.write_text("#!/bin/sh\nprintf '%s\\n' 'NAME ID SIZE MODIFIED' 'qwen 123 4GB today'\n")
+        ollama.write_text("#!/bin/sh\nprintf '%s\\n' 'NAME ID SIZE MODIFIED' 'qwen 123 4GB today' 'writer 456 4GB today'\n")
         ollama.chmod(0o700)
         path = root / "profile" / "config.toml"
         configure(root, columns)
         verify_saved(root, path, columns)
-        # Use two fake stdio models when checking dispatch so the test never
-        # sends a request to Anthropic.
-        config = path.read_text().replace("anthropic/claude-opus-5-5", "codex/gpt-6.3-astra")
-        path.write_text(config)
-        verify_progress(root, path, columns)
-        print(f"Passed setup, cancel and routing progress at {columns} columns.")
+        print(f"Passed setup, persistence and cancel at {columns} columns.")

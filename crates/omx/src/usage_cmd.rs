@@ -41,7 +41,7 @@ fn breakdown(title: &str, period: &Period) {
     }
     for (model, t) in &period.by_model {
         let billing = if omx_core::pricing::is_subscription(model) {
-            " (ChatGPT plan allowance)"
+            " (historical ChatGPT subscription)"
         } else {
             ""
         };
@@ -106,7 +106,9 @@ pub fn run(app: &App, this_project: bool) -> Result<()> {
             .filter(|entry| omx_core::pricing::is_subscription(&entry.model))
             .count() as u64;
         if subscription > 0 {
-            println!("\n* {subscription} calls used ChatGPT plan allowance.");
+            println!(
+                "\n* {subscription} historical calls used the retired ChatGPT subscription integration."
+            );
         }
         let unknown = s
             .all_time
