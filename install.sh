@@ -128,7 +128,19 @@ elif [ -n "$VERSION" ] && newer "$have" "$want"; then
 else
   say "Upgrading omx $have -> $want..."
 fi
-fetch "$base/$file" "$tmp/$file" || die "couldn't download $base/$file"
+if ! fetch "$base/$file" "$tmp/$file" 2>/dev/null; then
+  # A new release's builds are added one by one, so the file for this
+  # machine may not be there yet: keep the omx that's installed
+  if [ -n "$existing" ]; then
+    say "omx $want for $target isn't available yet (its build may still be running). Try again later."
+    say "Starting omx ${have:-(installed)}."
+    start "$existing"
+    exit 0
+  fi
+  die "omx $want for $target isn't available yet (its build may still be running).
+Try again later, or install an earlier release with --version (see https://github.com/$REPO/releases).
+Couldn't download $base/$file"
+fi
 fetch "$base/$file.sha256" "$tmp/$file.sha256" || die "couldn't download the checksum for $file"
 
 want=$(awk '{print $1}' "$tmp/$file.sha256")
