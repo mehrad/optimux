@@ -3,16 +3,16 @@
 # GitHub Release. install.sh downloads them,
 # so nobody needs Rust to install omx.
 #
+# The release starts as a draft. install.sh follows releases/latest, which
+# skips drafts, so nobody is offered a version until the publish job has
+# checked that all 8 files (4 platforms, each a tar.gz and a .sha256) are
+# there. A missing build keeps the previous version as the latest.
+#
 # The Apple Silicon build (omx-aarch64-apple-darwin) runs on a self-hosted
 # runner on the maintainer's Mac (labels self-hosted, macOS, ARM64,
-# omx-release), after the release is out: GitHub's macOS arm64 runners often
-# can't be had. If that Mac is off, the job waits (up to 24 hours) and the
-# other builds are already published. To do it by hand instead, on an Apple
-# Silicon Mac at the tag:
-#   cargo build --release --locked -p omx
-#   tar -C target/release -czf omx-aarch64-apple-darwin.tar.gz omx
-#   shasum -a 256 omx-aarch64-apple-darwin.tar.gz > omx-aarch64-apple-darwin.tar.gz.sha256
-#   gh release upload vX.Y.Z omx-aarch64-apple-darwin.tar.gz* --repo mehrad/optimux
+# omx-release): GitHub's macOS arm64 runners often can't be had. If that Mac
+# is off, the job waits (up to 24 hours) and the release stays a draft. To
+# build and publish from the Mac by hand instead: scripts/release-mac.sh vX.Y.Z
 name: Release
 
 on:
@@ -103,11 +103,12 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber
           else
-            gh release create "$TAG" dist/* --title "omx $TAG" --generate-notes
+            # a draft until the publish job finds every platform's files
+            gh release create "$TAG" dist/* --draft --title "omx $TAG" --generate-notes
           fi
 
   # Apple Silicon, on the self-hosted runner (see the top of this file). It
-  # adds its files to the release the job above published.
+  # adds its files to the draft the job above made.
   mac-arm64:
     needs: release
     # only for this repository, never for a fork's copy of this workflow
@@ -145,3 +146,22 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: gh release upload "$TAG" dist/* --clobber
+
+  # Publish only a complete release: until then install.sh keeps offering
+  # the previous version.
+  publish:
+    needs: [release, mac-arm64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+          sparse-checkout: scripts
+      - name: Check every platform's files, then publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: scripts/publish-release.sh "$TAG"
