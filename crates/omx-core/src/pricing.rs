@@ -171,13 +171,43 @@ pub fn prices_for(config: &Config, model: &str) -> (PriceSource, Option<Prices>)
 /// Cost of tokens at given prices. `prompt_tokens` includes cache reads and
 /// writes; each part is charged at its own rate.
 pub fn cost_at(prices: &Prices, u: &Usage) -> f64 {
+    cost_parts(prices, u).total()
+}
+
+/// A cost split by what it paid for, in USD.
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize)]
+pub struct CostParts {
+    /// Input read fresh (not from the cache).
+    pub input: f64,
+    pub cache_read: f64,
+    pub cache_write: f64,
+    /// Output, thinking included.
+    pub output: f64,
+}
+
+impl CostParts {
+    pub fn total(&self) -> f64 {
+        self.input + self.cache_read + self.cache_write + self.output
+    }
+    pub fn add(&mut self, o: &CostParts) {
+        self.input += o.input;
+        self.cache_read += o.cache_read;
+        self.cache_write += o.cache_write;
+        self.output += o.output;
+    }
+}
+
+/// What each kind of token in `u` cost at `prices`.
+pub fn cost_parts(prices: &Prices, u: &Usage) -> CostParts {
     let cached = u.cached_tokens.min(u.prompt_tokens);
     let written = u.cache_write_tokens.min(u.prompt_tokens - cached);
     let fresh = u.prompt_tokens - cached - written;
-    fresh as f64 * prices.input
-        + cached as f64 * prices.cached_input
-        + written as f64 * prices.cache_write
-        + u.completion_tokens as f64 * prices.output
+    CostParts {
+        input: fresh as f64 * prices.input,
+        cache_read: cached as f64 * prices.cached_input,
+        cache_write: written as f64 * prices.cache_write,
+        output: u.completion_tokens as f64 * prices.output,
+    }
 }
 
 /// USD cost of one call, or None when no price is known for the model.

@@ -158,10 +158,33 @@ fn insert_task(
     message: &str,
 ) -> crate::Result<()> {
     store.conn().execute(
-        "INSERT INTO tasks (id, ts, session, project, kind, use_case) VALUES (?1, ?2, ?3, ?4, 'chat', ?5)",
-        params![id, store::now(), session, project, crate::quality::use_case(message)],
+        "INSERT INTO tasks (id, ts, session, project, kind, use_case, request)
+         VALUES (?1, ?2, ?3, ?4, 'chat', ?5, ?6)",
+        params![
+            id,
+            store::now(),
+            session,
+            project,
+            crate::quality::use_case(message),
+            request_text(message)
+        ],
     )?;
     Ok(())
+}
+
+/// The longest request text kept on a task (characters).
+pub const REQUEST_CHARS: usize = 240;
+
+/// A request as `tasks.request` keeps it: on one line, at most
+/// [`REQUEST_CHARS`] characters.
+pub fn request_text(message: &str) -> String {
+    let one_line = message.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.chars().count() <= REQUEST_CHARS {
+        return one_line;
+    }
+    let mut s: String = one_line.chars().take(REQUEST_CHARS - 1).collect();
+    s.push('…');
+    s
 }
 
 /// The finished task: where it ran and how it went.
@@ -1097,6 +1120,16 @@ async fn run_request(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn request_text_is_one_short_line() {
+        assert_eq!(request_text("  fix\n\n the   router "), "fix the router");
+        let long = "word ".repeat(200);
+        let t = request_text(&long);
+        assert_eq!(t.chars().count(), REQUEST_CHARS);
+        assert!(t.ends_with('…'));
+    }
+
     use super::*;
 
     #[test]

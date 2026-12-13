@@ -95,6 +95,9 @@ enum Cmd {
         /// Print the numbers as JSON.
         #[arg(long)]
         json: bool,
+        /// How many of the most expensive requests to list.
+        #[arg(long, default_value_t = omx_core::report::TOP_REQUESTS)]
+        top: usize,
     },
     /// GitHub sign-in: status, login, logout.
     #[command(subcommand)]
@@ -145,6 +148,7 @@ fn run() -> Result<()> {
             days,
             bench,
             json,
+            top,
         }) => report_cmd::run(
             &app,
             &report_cmd::Opts {
@@ -153,6 +157,7 @@ fn run() -> Result<()> {
                 days,
                 bench,
                 json,
+                top,
             },
         ),
         Some(Cmd::Github(cmd)) => github_cmd::run(&mut app, cmd),

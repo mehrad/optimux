@@ -202,7 +202,7 @@ pub async fn run(app: &mut App, o: Opts) -> Result<()> {
             pal.dim("Saved. `omx report --bench` shows the runs over time.")
         );
     }
-    for line in crate::report_cmd::quality_lines(&quality) {
+    for line in crate::report_cmd::quality_lines(&quality, &pal) {
         println!("{line}");
     }
 
