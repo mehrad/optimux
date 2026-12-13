@@ -659,11 +659,14 @@ fn savings_line(
         let saved = s.total.saved();
         let vs = refs.join(", ");
         Some(if saved >= 0.0 {
-            format!("Saved ${saved:.4} compared with sending everything to {vs}{left_out}")
+            format!(
+                "Saved {} compared with sending everything to {vs}{left_out}",
+                crate::usage_cmd::money(saved)
+            )
         } else {
             format!(
-                "Spent ${:.4} more than sending everything to {vs} would have{left_out}",
-                -saved
+                "Spent {} more than sending everything to {vs} would have{left_out}",
+                crate::usage_cmd::money(-saved)
             )
         })
     } else if s.not_measured_calls > 0 {
@@ -862,22 +865,65 @@ fn runtime(
 }
 
 fn cost_line(label: &str, entries: &[usage::Entry]) -> String {
+    use crate::usage_cmd::{money, tokens};
     let cost: f64 = entries.iter().filter_map(|e| e.cost).sum();
     let unknown = entries.iter().filter(|e| e.cost.is_none()).count();
-    let tokens: u64 = entries
+    let used: u64 = entries
         .iter()
         .map(|e| e.usage.prompt_tokens + e.usage.completion_tokens)
         .sum();
     let n = entries.len();
     let mut s = format!(
-        "{label}: ${cost:.4}{} over {n} call{}, {tokens} tokens",
+        "{label}: {}{} over {n} call{}, {} tokens",
+        money(cost),
         if unknown > 0 { "+" } else { "" },
-        if n == 1 { "" } else { "s" }
+        if n == 1 { "" } else { "s" },
+        tokens(used)
     );
     if unknown > 0 {
         s.push_str(&format!(" ({unknown} without a known price)"));
     }
     s
+}
+
+/// Each model's share of `entries`' cost as bars, the most first.
+fn cost_bars(entries: &[usage::Entry]) -> Vec<String> {
+    use crate::plot::{self, Bar, Color, Palette};
+    let mut by: std::collections::BTreeMap<&str, (u64, f64)> = Default::default();
+    for e in entries {
+        let m = by.entry(e.model.as_str()).or_default();
+        m.0 += 1;
+        m.1 += e.cost.unwrap_or(0.0);
+    }
+    let total: f64 = by.values().map(|v| v.1).sum();
+    if total < 0.005 {
+        return Vec::new();
+    }
+    let mut rows: Vec<(&str, (u64, f64))> = by.into_iter().collect();
+    rows.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
+    let bars: Vec<Bar> = rows
+        .into_iter()
+        .filter(|(_, (_, c))| *c >= 0.005)
+        .map(|(m, (n, c))| Bar {
+            label: m.rsplit('/').next().unwrap_or(m).to_string(),
+            value: c,
+            text: format!(
+                "{:>7} {:>4.0}%  {n} calls",
+                crate::usage_cmd::money(c),
+                c / total * 100.0
+            ),
+            color: Color::Orange,
+        })
+        .collect();
+    plot::bars(
+        &bars,
+        None,
+        plot::term_width().saturating_sub(4).min(80),
+        &Palette::detect(),
+    )
+    .into_iter()
+    .map(|l| format!("  {l}"))
+    .collect()
 }
 
 /// The input's view of the chat: the agents and the status bar.
@@ -1653,6 +1699,9 @@ pub async fn run(app: &mut App) -> Result<()> {
                     .collect();
                 println!("{}", cost_line("This chat", &chat));
                 println!("{}", cost_line(&format!("Project {}", project.name), &all));
+                for l in cost_bars(&all) {
+                    println!("{l}");
+                }
                 if let Some(line) = savings_line(app, &config, &all) {
                     println!("{line}");
                 }

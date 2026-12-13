@@ -125,6 +125,8 @@ pub struct Day {
     pub reference: f64,
     /// Calls by role (conductor, simple, complex, bench ...).
     pub by_role: BTreeMap<String, u64>,
+    /// Cost of the calls with a known price, by model.
+    pub cost_by_model: BTreeMap<String, f64>,
 }
 
 impl Day {
@@ -163,7 +165,10 @@ pub fn daily(config: &Config, entries: &[Entry], days: u32, now: f64) -> Vec<Day
             let day = &mut out[i];
             day.calls += 1;
             match e.cost {
-                Some(c) => day.cost += c,
+                Some(c) => {
+                    day.cost += c;
+                    *day.cost_by_model.entry(e.model.clone()).or_default() += c;
+                }
                 None if !crate::pricing::is_subscription(&e.model) => day.unpriced += 1,
                 None => {}
             }
@@ -237,7 +242,47 @@ pub struct Spending {
     /// Calls not made for a request (Conductor overhead aside, the
     /// benchmark, suggestions ...), by role: (calls, cost).
     pub other: BTreeMap<String, (u64, f64)>,
+    /// By project, the most expensive first.
+    pub projects: Vec<ProjectSpend>,
+    /// The most expensive chats, the most expensive first.
+    pub chats: Vec<ChatSpend>,
 }
+
+/// One project's calls and cost.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct ProjectSpend {
+    pub project: String,
+    pub calls: u64,
+    pub requests: u64,
+    pub cost: f64,
+}
+
+/// One chat (a session) and its requests: what a single sitting cost.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct ChatSpend {
+    pub session: String,
+    pub project: String,
+    /// The first and the last call.
+    pub first: f64,
+    pub last: f64,
+    pub requests: u64,
+    pub calls: u64,
+    pub cost: f64,
+    /// The most requests that were running at once (agents in parallel).
+    pub parallel: u64,
+    /// Requests that didn't finish well, and what they cost.
+    pub failed: u64,
+    pub failed_cost: f64,
+    /// Cost by model, the most first.
+    pub models: Vec<(String, f64)>,
+    /// The largest input of a single call: how big a context got.
+    pub biggest_context: u64,
+    /// The longest request, from its first call to its last.
+    pub longest_ms: u64,
+}
+
+/// How many chats the report lists by cost.
+pub const TOP_CHATS: usize = 5;
 
 /// How many requests the report lists by cost.
 pub const TOP_REQUESTS: usize = 10;
@@ -314,7 +359,6 @@ pub fn spending(store: &Store, config: &Config, entries: &[Entry], top: usize) -
             .total_cmp(&a.cost)
             .then(b.prompt_tokens.cmp(&a.prompt_tokens))
     });
-    ranked.truncate(top);
     let mut stmt = store.conn().prepare(
         "SELECT ts, project, kind, tier, model, use_case, outcome, request, steps, duration_ms
          FROM tasks WHERE id = ?1",
@@ -351,12 +395,16 @@ pub fn spending(store: &Store, config: &Config, entries: &[Entry], top: usize) -
             Err(e) => return Err(e.into()),
         }
     }
+    let chats = chats(entries, &ranked);
+    ranked.truncate(top);
     Ok(Spending {
         models,
         top: ranked,
         requests,
         requests_cost,
         other,
+        projects: projects(entries),
+        chats,
     })
 }
 
@@ -410,6 +458,125 @@ pub fn browse(
         models: s.models,
         other: s.other,
     })
+}
+
+fn projects(entries: &[Entry]) -> Vec<ProjectSpend> {
+    let mut by: BTreeMap<&str, (ProjectSpend, std::collections::BTreeSet<&str>)> = BTreeMap::new();
+    for e in entries {
+        let (p, tasks) = by.entry(e.project.as_str()).or_insert_with(|| {
+            (
+                ProjectSpend {
+                    project: e.project.clone(),
+                    ..Default::default()
+                },
+                Default::default(),
+            )
+        });
+        p.calls += 1;
+        p.cost += e.cost.unwrap_or(0.0);
+        if let Some(t) = &e.task_id {
+            tasks.insert(t);
+        }
+    }
+    let mut out: Vec<ProjectSpend> = by
+        .into_values()
+        .map(|(mut p, tasks)| {
+            p.requests = tasks.len() as u64;
+            p
+        })
+        .collect();
+    out.sort_by(|a, b| b.cost.total_cmp(&a.cost).then(b.calls.cmp(&a.calls)));
+    out
+}
+
+/// Requests grouped by the chat they ran in, the most expensive first.
+/// `tasks` must carry each request's outcome.
+fn chats(entries: &[Entry], tasks: &[TaskSpend]) -> Vec<ChatSpend> {
+    let outcome: BTreeMap<&str, &str> = tasks
+        .iter()
+        .map(|t| (t.id.as_str(), t.outcome.as_str()))
+        .collect();
+    // each request's span and chat, from its calls
+    let mut spans: BTreeMap<&str, (&str, f64, f64, f64)> = BTreeMap::new();
+    let mut chats: BTreeMap<&str, ChatSpend> = BTreeMap::new();
+    let mut models: BTreeMap<&str, BTreeMap<String, f64>> = BTreeMap::new();
+    for e in entries {
+        let Some(task) = e.task_id.as_deref() else {
+            continue;
+        };
+        let end = e.ts + e.duration_ms.unwrap_or(0) as f64 / 1000.0;
+        let span = spans
+            .entry(task)
+            .or_insert((e.session.as_str(), e.ts, end, 0.0));
+        span.1 = span.1.min(e.ts);
+        span.2 = span.2.max(end);
+        span.3 += e.cost.unwrap_or(0.0);
+        let c = chats
+            .entry(e.session.as_str())
+            .or_insert_with(|| ChatSpend {
+                session: e.session.clone(),
+                project: e.project.clone(),
+                first: e.ts,
+                last: e.ts,
+                ..Default::default()
+            });
+        c.first = c.first.min(e.ts);
+        c.last = c.last.max(end);
+        c.calls += 1;
+        c.cost += e.cost.unwrap_or(0.0);
+        c.biggest_context = c.biggest_context.max(e.usage.prompt_tokens);
+        if let Some(cost) = e.cost {
+            *models
+                .entry(e.session.as_str())
+                .or_default()
+                .entry(e.model.clone())
+                .or_default() += cost;
+        }
+    }
+    let mut by_chat: BTreeMap<&str, Vec<(f64, f64)>> = BTreeMap::new();
+    for (task, (session, start, end, cost)) in &spans {
+        let c = chats
+            .get_mut(session)
+            .expect("a request's chat was counted");
+        c.requests += 1;
+        c.longest_ms = c.longest_ms.max(((end - start) * 1000.0) as u64);
+        let o = outcome.get(task).copied().unwrap_or("running");
+        if o != "ok" && o != "running" && !o.is_empty() {
+            c.failed += 1;
+            c.failed_cost += cost;
+        }
+        by_chat.entry(session).or_default().push((*start, *end));
+    }
+    for (session, spans) in by_chat {
+        // the most spans open at one moment
+        let mut edges: Vec<(f64, i64)> =
+            spans.iter().flat_map(|&(s, e)| [(s, 1), (e, -1)]).collect();
+        edges.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let (mut open, mut most) = (0i64, 0i64);
+        for (_, d) in edges {
+            open += d;
+            most = most.max(open);
+        }
+        if let Some(c) = chats.get_mut(session) {
+            c.parallel = most.max(1) as u64;
+        }
+    }
+    let mut out: Vec<ChatSpend> = chats
+        .into_iter()
+        .map(|(session, mut c)| {
+            let mut m: Vec<(String, f64)> = models
+                .remove(session)
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            m.sort_by(|a, b| b.1.total_cmp(&a.1));
+            c.models = m;
+            c
+        })
+        .collect();
+    out.sort_by(|a, b| b.cost.total_cmp(&a.cost));
+    out.truncate(TOP_CHATS);
+    out
 }
 
 /// Everything `omx report` shows.
@@ -735,5 +902,60 @@ mod tests {
         assert_eq!(b.calls["b"].len(), 1);
         assert_eq!(b.other["complex"].0, 1);
         assert_eq!(b.models[0].model, "strong");
+    }
+
+    #[test]
+    fn chats_group_requests_and_count_agents_at_once() {
+        let s = Store::open_in_memory().unwrap();
+        let c = priced();
+        let now = store::now();
+        for (id, outcome) in [
+            ("a", "ok"),
+            ("b", "provider_error"),
+            ("c", "ok"),
+            ("d", "ok"),
+        ] {
+            task(&s, id, now, "complex", Some("complex"), None, outcome);
+        }
+        let call = |task: &str, session: &str, ts: f64, secs: u64, prompt: u64| {
+            let mut e = entry(&c, ts, "complex", "strong");
+            e.task_id = Some(task.into());
+            e.session = session.into();
+            e.project = "/p/game".into();
+            e.duration_ms = Some(secs * 1000);
+            e.usage.prompt_tokens = prompt;
+            e.cost = crate::pricing::cost_for(&c, "strong", &e.usage);
+            e
+        };
+        let t0 = now - 1000.0;
+        let entries = vec![
+            // chat one: a, b and c overlap, so 3 ran at once
+            call("a", "one", t0, 100, 1_000_000),
+            call("b", "one", t0 + 10.0, 100, 1_000_000),
+            call("c", "one", t0 + 20.0, 10, 500_000),
+            call("a", "one", t0 + 200.0, 10, 2_000_000),
+            // chat two: one small request
+            call("d", "two", t0, 5, 1_000),
+            call_none(&c, t0),
+        ];
+        fn call_none(c: &Config, ts: f64) -> Entry {
+            let mut e = entry(c, ts, "bench", "cheap");
+            e.session = "one".into();
+            e
+        }
+        let sp = spending(&s, &c, &entries, 10).unwrap();
+        let one = &sp.chats[0];
+        assert_eq!(one.session, "one");
+        assert_eq!((one.requests, one.calls, one.parallel), (3, 4, 3));
+        assert_eq!(one.failed, 1);
+        // b alone: 1M fresh at $10
+        assert!((one.failed_cost - 10.0).abs() < 1e-9, "{}", one.failed_cost);
+        assert_eq!(one.biggest_context, 2_000_000);
+        assert_eq!(one.longest_ms, 210_000);
+        assert_eq!(one.models[0].0, "strong");
+        let two = &sp.chats[1];
+        assert_eq!((two.requests, two.parallel, two.failed), (1, 1, 0));
+        let game = sp.projects.iter().find(|p| p.project == "/p/game").unwrap();
+        assert_eq!((game.calls, game.requests), (5, 4));
     }
 }
