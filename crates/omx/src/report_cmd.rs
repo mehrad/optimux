@@ -7,7 +7,7 @@ use omx_core::bench::{self, Score};
 use omx_core::report::{self, Report};
 
 use crate::app::App;
-use crate::plot::{self, Align, Bar, Color, Palette, Series};
+use crate::plot::{self, Align, Bar, Color, Palette};
 use crate::usage_cmd::{money, tokens};
 
 #[derive(Debug, Clone)]
@@ -58,6 +58,7 @@ pub fn run(app: &App, o: &Opts) -> Result<()> {
     let mut out = vec![pal.bold(&format!("omx report · the last {} days · {scope}", r.days))];
     if !o.bench && !o.quality {
         out.extend(cost_section(&r, width, &pal));
+        out.extend(where_section(&r, width, &pal));
         out.extend(requests_section(&r, width, &pal));
         out.extend(routing_section(&r, width, &pal));
     }
@@ -187,43 +188,11 @@ fn cost_section(r: &Report, width: usize, pal: &Palette) -> Vec<String> {
     }
     out.push(line);
     out.push(String::new());
-    let labels: Vec<String> = r.daily.iter().map(|d| short_date(&d.date)).collect();
-    let measured = r.daily.iter().any(|d| d.reference > 0.0);
-    let spent_name = if r.daily.iter().any(|d| d.unpriced > 0) {
-        "spent (calls with a known price)"
-    } else {
-        "spent"
-    };
-    let series = if measured {
-        vec![
-            Series {
-                name: spent_name.into(),
-                values: r.daily.iter().map(|d| d.spent).collect(),
-                color: Color::Blue,
-            },
-            Series {
-                name: "all on the Complex model".into(),
-                values: r.daily.iter().map(|d| d.reference).collect(),
-                color: Color::Orange,
-            },
-        ]
-    } else {
-        vec![Series {
-            name: "spent".into(),
-            values: r.daily.iter().map(|d| d.cost).collect(),
-            color: Color::Blue,
-        }]
-    };
-    for l in plot::line_chart(
-        &series,
-        &labels,
-        width.saturating_sub(4).min(100),
-        8,
-        &|v| money(v),
-        pal,
-    ) {
-        out.push(format!("  {l}"));
-    }
+    out.extend(
+        days_chart(r, width.saturating_sub(4).min(100), pal)
+            .into_iter()
+            .map(|l| format!("  {l}")),
+    );
     if unpriced > 0 {
         let models: Vec<String> = r
             .unpriced
@@ -251,6 +220,202 @@ fn cost_section(r: &Report, width: usize, pal: &Palette) -> Vec<String> {
     out.extend(models_table(r, pal));
     out.extend(parts_lines(r, width, pal));
     out
+}
+
+/// The days with calls (weeks, past two weeks of them), each a bar split
+/// by model: the 3 that cost the most, then the rest together.
+fn days_chart(r: &Report, width: usize, pal: &Palette) -> Vec<String> {
+    let models: Vec<&str> = r
+        .spending
+        .models
+        .iter()
+        .filter(|m| m.cost > 0.0)
+        .take(3)
+        .map(|m| m.model.as_str())
+        .collect();
+    let mut legend: Vec<String> = models
+        .iter()
+        .map(|m| m.rsplit('/').next().unwrap_or(m).to_string())
+        .collect();
+    let more = r.spending.models.iter().filter(|m| m.cost > 0.0).count() > models.len();
+    if more {
+        legend.push("other models".into());
+    }
+    let split = |d: &omx_core::report::Day| -> Vec<f64> {
+        let mut v: Vec<f64> = models
+            .iter()
+            .map(|m| d.cost_by_model.get(*m).copied().unwrap_or(0.0))
+            .collect();
+        if more {
+            v.push(d.cost - v.iter().sum::<f64>());
+        }
+        v
+    };
+    let first = r.daily.iter().position(|d| d.calls > 0);
+    let Some(first) = first else {
+        return Vec::new();
+    };
+    let days = &r.daily[first..];
+    let busy = days.iter().filter(|d| d.calls > 0).count();
+    // (label, split, calls, saved)
+    let mut rows: Vec<(String, Vec<f64>, u64, f64)> = Vec::new();
+    if busy <= 14 {
+        for d in days.iter().filter(|d| d.calls > 0) {
+            rows.push((day_label(&d.date), split(d), d.calls, d.saved()));
+        }
+    } else {
+        for d in days {
+            let week = week_label(&d.date);
+            match rows.last_mut() {
+                Some(row) if row.0 == week => {
+                    for (a, b) in row.1.iter_mut().zip(split(d)) {
+                        *a += b;
+                    }
+                    row.2 += d.calls;
+                    row.3 += d.saved();
+                }
+                _ => rows.push((week, split(d), d.calls, d.saved())),
+            }
+        }
+        rows.retain(|r| r.2 > 0);
+    }
+    let rows: Vec<(String, Vec<f64>, String)> = rows
+        .into_iter()
+        .map(|(label, v, calls, saved)| {
+            let cost: f64 = v.iter().sum();
+            let mut text = format!("{:>7}  {calls:>4} calls", money(cost));
+            if saved.abs() >= 0.005 {
+                text.push_str(&format!("  saved {}", money(saved)));
+            }
+            (label, v, text)
+        })
+        .collect();
+    plot::stacked_bars(&legend, &rows, width, pal)
+}
+
+/// "Fri Dec 12" from "2026-12-12".
+fn day_label(date: &str) -> String {
+    chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
+        .map(|d| d.format("%a %b %d").to_string())
+        .unwrap_or_else(|_| date.to_string())
+}
+
+/// "week of Dec 08" (its Monday) from "2026-12-12".
+fn week_label(date: &str) -> String {
+    use chrono::Datelike;
+    chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
+        .map(|d| {
+            let monday = d - chrono::Duration::days(d.weekday().num_days_from_monday() as i64);
+            monday.format("week of %b %d").to_string()
+        })
+        .unwrap_or_else(|_| date.to_string())
+}
+
+/// By project, then the chats that cost the most: one sitting, with every
+/// request in it, and what made it expensive.
+fn where_section(r: &Report, width: usize, pal: &Palette) -> Vec<String> {
+    let sp = &r.spending;
+    let total: f64 = sp.projects.iter().map(|p| p.cost).sum();
+    if total <= 0.0 {
+        return Vec::new();
+    }
+    let mut out = heading(pal, "Where the money went");
+    out.push(pal.dim("  By project"));
+    let rows: Vec<Bar> = sp
+        .projects
+        .iter()
+        .filter(|p| p.cost >= 0.005)
+        .map(|p| {
+            let mut text = format!("{:>7} {:>4.0}%", money(p.cost), p.cost / total * 100.0);
+            if p.requests > 0 {
+                text.push_str(&format!(
+                    "  {} request{}",
+                    p.requests,
+                    if p.requests == 1 { "" } else { "s" }
+                ));
+            }
+            Bar {
+                label: project_name(&p.project),
+                value: p.cost,
+                text,
+                color: Color::Blue,
+            }
+        })
+        .collect();
+    for l in plot::bars(&rows, None, width.saturating_sub(6).min(96), pal) {
+        out.push(format!("    {l}"));
+    }
+    let chats: Vec<_> = sp.chats.iter().filter(|c| c.cost >= 0.01).collect();
+    if chats.is_empty() {
+        return out;
+    }
+    out.push(String::new());
+    out.push(
+        pal.dim("  The chats that cost the most (one chat is one sitting, its agents included)"),
+    );
+    for (i, c) in chats.iter().enumerate() {
+        let mut head = vec![
+            project_name(&c.project),
+            span(c.first, c.last),
+            format!(
+                "{} request{}",
+                c.requests,
+                if c.requests == 1 { "" } else { "s" }
+            ),
+        ];
+        if c.parallel > 1 {
+            head.push(pal.paint(Color::Orange, &format!("up to {} at once", c.parallel)));
+        }
+        head.push(format!("{} calls", c.calls));
+        out.push(format!(
+            "  {:>2}  {}  {}",
+            i + 1,
+            pal.paint(Color::Orange, &format!("{:>6}", money(c.cost))),
+            head.join(" · ")
+        ));
+        let models: Vec<String> = c
+            .models
+            .iter()
+            .filter(|(_, v)| *v >= 0.005)
+            .map(|(m, v)| format!("{} {}", m.rsplit('/').next().unwrap_or(m), money(*v)))
+            .collect();
+        let mut why = vec![models.join(", ")];
+        if c.biggest_context >= 20_000 {
+            why.push(format!("context up to {}", tokens(c.biggest_context)));
+        }
+        if c.longest_ms >= 60_000 {
+            why.push(format!("longest request {}", duration(c.longest_ms)));
+        }
+        out.push(format!("            {}", pal.dim(&why.join(" · "))));
+        if c.failed > 0 && c.failed_cost >= 0.005 {
+            out.push(format!(
+                "            {}",
+                pal.paint(
+                    Color::Red,
+                    &format!(
+                        "{} of it on {} request{} that didn't finish well",
+                        money(c.failed_cost),
+                        c.failed,
+                        if c.failed == 1 { "" } else { "s" }
+                    )
+                )
+            ));
+        }
+    }
+    out
+}
+
+/// "Dec 12 22:02-23:07", or "Dec 10 22:20 - Dec 12 11:30" across days.
+fn span(first: f64, last: f64) -> String {
+    use chrono::TimeZone;
+    let at = |ts: f64| chrono::Local.timestamp_opt(ts as i64, 0).single();
+    match (at(first), at(last)) {
+        (Some(a), Some(b)) if a.date_naive() == b.date_naive() => {
+            format!("{}-{}", a.format("%b %d %H:%M"), b.format("%H:%M"))
+        }
+        (Some(a), Some(b)) => format!("{} - {}", a.format("%b %d %H:%M"), b.format("%b %d %H:%M")),
+        _ => "?".into(),
+    }
 }
 
 /// Calls, tokens and cost by model, with each model's share of the cost.
@@ -486,11 +651,16 @@ fn requests_section(r: &Report, width: usize, pal: &Palette) -> Vec<String> {
             "  Older omx versions didn't save what was asked; requests from now on show their text.",
         ));
     }
+    if !sp.top.is_empty() {
+        out.push(pal.dim(
+            "  Every request and each of its calls: omx report --browse (/report browse in the chat).",
+        ));
+    }
     out
 }
 
 /// "Dec 10 22:22", local time.
-fn when(ts: f64) -> String {
+pub(crate) fn when(ts: f64) -> String {
     use chrono::TimeZone;
     chrono::Local
         .timestamp_opt(ts as i64, 0)
@@ -500,7 +670,7 @@ fn when(ts: f64) -> String {
 }
 
 /// "8s", "3m 27s", "21m", "1h 05m".
-fn duration(ms: u64) -> String {
+pub(crate) fn duration(ms: u64) -> String {
     let s = ms / 1000;
     if s < 60 {
         format!("{s}s")
@@ -514,7 +684,7 @@ fn duration(ms: u64) -> String {
 }
 
 /// The last part of a project's path ("omx").
-fn project_name(key: &str) -> String {
+pub(crate) fn project_name(key: &str) -> String {
     if key.is_empty() || key == omx_core::usage::NO_PROJECT {
         return "no project".into();
     }
@@ -572,11 +742,6 @@ fn bench_section(app: &App, r: &Report, width: usize, pal: &Palette) -> Result<V
         }
     }
     Ok(out)
-}
-
-/// "2026-12-05" → "12-05".
-fn short_date(d: &str) -> String {
-    d.get(5..).unwrap_or(d).to_string()
 }
 
 fn clip(s: &str, n: usize) -> String {
@@ -663,4 +828,109 @@ pub(crate) fn quality_lines(rows: &[omx_core::quality::Summary], pal: &Palette) 
         lines.push(format!("  {l}"));
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use omx_core::report::{ChatSpend, Day, ModelSpend, ProjectSpend};
+
+    fn report() -> Report {
+        let mut r = Report {
+            days: 30,
+            ..Default::default()
+        };
+        r.spending.models = vec![
+            ModelSpend {
+                model: "a/opus".into(),
+                cost: 9.0,
+                ..Default::default()
+            },
+            ModelSpend {
+                model: "a/haiku".into(),
+                cost: 1.0,
+                ..Default::default()
+            },
+        ];
+        let day = |date: &str, calls: u64, opus: f64, haiku: f64| Day {
+            date: date.into(),
+            calls,
+            cost: opus + haiku,
+            cost_by_model: [("a/opus".to_string(), opus), ("a/haiku".to_string(), haiku)]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        r.daily = vec![
+            day("2026-12-10", 0, 0.0, 0.0),
+            day("2026-12-11", 5, 1.0, 1.0),
+            day("2026-12-12", 0, 0.0, 0.0),
+            day("2026-12-13", 9, 8.0, 0.0),
+        ];
+        r.spending.projects = vec![
+            ProjectSpend {
+                project: "/p/game".into(),
+                calls: 10,
+                requests: 3,
+                cost: 8.0,
+            },
+            ProjectSpend {
+                project: "/p/omx".into(),
+                calls: 4,
+                requests: 1,
+                cost: 2.0,
+            },
+        ];
+        r.spending.chats = vec![ChatSpend {
+            session: "s".into(),
+            project: "/p/game".into(),
+            first: 1_000.0,
+            last: 2_000.0,
+            requests: 4,
+            calls: 30,
+            cost: 5.25,
+            parallel: 4,
+            failed: 1,
+            failed_cost: 1.25,
+            models: vec![("a/opus".into(), 5.2)],
+            biggest_context: 114_000,
+            longest_ms: 460_000,
+        }];
+        r
+    }
+
+    #[test]
+    fn days_chart_shows_busy_days_split_by_model() {
+        let out = days_chart(&report(), 60, &Palette::PLAIN);
+        assert_eq!(out[0], "# opus  = haiku");
+        // quiet days are left out
+        assert_eq!(out.len(), 3, "{out:?}");
+        assert!(
+            out[1].starts_with("Fri Dec 11 #") && out[1].contains("$2.00"),
+            "{out:?}"
+        );
+        assert!(
+            out[2].starts_with("Sun Dec 13 #") && out[2].contains("9 calls"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn where_section_names_projects_and_expensive_chats() {
+        let out = where_section(&report(), 100, &Palette::PLAIN).join("\n");
+        assert!(out.contains("Where the money went"), "{out}");
+        assert!(out.contains("game") && out.contains("80%"), "{out}");
+        assert!(
+            out.contains("4 requests · up to 4 at once · 30 calls"),
+            "{out}"
+        );
+        assert!(
+            out.contains("opus $5.20 · context up to 114k · longest request 7m 40s"),
+            "{out}"
+        );
+        assert!(
+            out.contains("$1.25 of it on 1 request that didn't finish well"),
+            "{out}"
+        );
+    }
 }

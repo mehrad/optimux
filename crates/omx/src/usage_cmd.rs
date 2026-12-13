@@ -7,6 +7,8 @@ use crate::app::App;
 use crate::plot::{self, Align, Palette};
 
 pub fn money(x: f64) -> String {
+    // an empty sum of f64 is -0.0, which would print as "$-0.00"
+    let x = if x == 0.0 { 0.0 } else { x };
     if x.abs() < 0.01 && x != 0.0 {
         format!("${x:.4}")
     } else {
@@ -62,11 +64,37 @@ fn print_table(title: &str, first: &str, rows: Vec<Vec<String>>, pal: &Palette) 
         return;
     }
     println!("\n{}", pal.bold(title));
-    let mut header = HEADER;
+    let mut header = HEADER.to_vec();
     header[0] = first;
-    for l in plot::table(&header, &ALIGN, &rows, pal) {
+    let mut align = ALIGN.to_vec();
+    if rows[0].len() > HEADER.len() {
+        header.push("share");
+        align.push(Align::Left);
+    }
+    for l in plot::table(&header, &align, &rows, pal) {
         println!("  {l}");
     }
+}
+
+/// [`cells`] with each row's share of the cost: a percentage and a bar.
+fn with_shares(rows: Vec<(String, &Totals)>, pal: &Palette) -> Vec<Vec<String>> {
+    let total: f64 = rows.iter().map(|r| r.1.cost).sum();
+    let top = rows.iter().map(|r| r.1.cost).fold(0.0, f64::max);
+    rows.into_iter()
+        .map(|(label, t)| {
+            let mut c = cells(label, t);
+            c.push(if total > 0.0 && t.cost >= 0.005 {
+                format!(
+                    "{:>3.0}% {}",
+                    t.cost / total * 100.0,
+                    pal.paint(plot::Color::Orange, &plot::bar(t.cost / top * 20.0, pal))
+                )
+            } else {
+                String::new()
+            });
+            c
+        })
+        .collect()
 }
 
 /// Most expensive first, then most calls.
@@ -114,45 +142,54 @@ pub fn run(app: &App, this_project: bool) -> Result<()> {
     print_table(
         "This month by model",
         "model",
-        ranked(&month.by_model)
-            .into_iter()
-            .map(|(model, t)| {
-                let label = if omx_core::pricing::is_subscription(model) {
-                    format!("{model} (ChatGPT plan, retired)")
-                } else {
-                    model.clone()
-                };
-                cells(label, t)
-            })
-            .collect(),
+        with_shares(
+            ranked(&month.by_model)
+                .into_iter()
+                .map(|(model, t)| {
+                    let label = if omx_core::pricing::is_subscription(model) {
+                        format!("{model} (ChatGPT plan, retired)")
+                    } else {
+                        model.clone()
+                    };
+                    (label, t)
+                })
+                .collect(),
+            &pal,
+        ),
         &pal,
     );
     print_table(
         "This month by role",
         "role",
-        ranked(&month.by_role)
-            .into_iter()
-            .map(|(role, t)| cells(role.clone(), t))
-            .collect(),
+        with_shares(
+            ranked(&month.by_role)
+                .into_iter()
+                .map(|(role, t)| (role.clone(), t))
+                .collect(),
+            &pal,
+        ),
         &pal,
     );
     if project.is_none() && s.all_time.by_project.len() > 1 {
         print_table(
             "By project (all time)",
             "project",
-            ranked(&s.all_time.by_project)
-                .into_iter()
-                .map(|(p, t)| {
-                    cells(
-                        if p.is_empty() || p == usage::NO_PROJECT {
-                            "(no project: benchmark, setup)".into()
-                        } else {
-                            short(p)
-                        },
-                        t,
-                    )
-                })
-                .collect(),
+            with_shares(
+                ranked(&s.all_time.by_project)
+                    .into_iter()
+                    .map(|(p, t)| {
+                        (
+                            if p.is_empty() || p == usage::NO_PROJECT {
+                                "(no project: benchmark, setup)".into()
+                            } else {
+                                short(p)
+                            },
+                            t,
+                        )
+                    })
+                    .collect(),
+                &pal,
+            ),
             &pal,
         );
     }
@@ -222,6 +259,14 @@ fn dirs_home() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn money_never_shows_minus_zero() {
+        let empty: f64 = std::iter::empty::<f64>().sum();
+        assert_eq!(money(empty), "$0.00");
+        assert_eq!(money(0.004), "$0.0040");
+        assert_eq!(money(-1.5), "$-1.50");
+    }
 
     #[test]
     fn tokens_read_at_a_glance() {

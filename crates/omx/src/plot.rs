@@ -194,7 +194,7 @@ pub fn table(header: &[&str], align: &[Align], rows: &[Vec<String>], pal: &Palet
 // -------------------------------------------------------------------- bars
 
 /// A bar `cells` long (fractional), with eighth-block precision in Unicode.
-fn bar(cells: f64, pal: &Palette) -> String {
+pub fn bar(cells: f64, pal: &Palette) -> String {
     let cells = finite(cells).max(0.0);
     if !pal.unicode {
         return "#".repeat(cells.round() as usize);
@@ -293,6 +293,61 @@ pub fn stacked(parts: &[(String, f64)], width: usize, pal: &Palette) -> Vec<Stri
         ));
     }
     vec![line, legend.join("  ")]
+}
+
+/// Horizontal bars, each split into the same parts (`legend` names them in
+/// order), scaled to the largest row total, with a legend line first.
+/// Rows are (label, a value per part, text after the bar).
+pub fn stacked_bars(
+    legend: &[String],
+    rows: &[(String, Vec<f64>, String)],
+    width: usize,
+    pal: &Palette,
+) -> Vec<String> {
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let label_w = rows.iter().map(|r| chars(&r.0)).max().unwrap_or(0);
+    let text_w = rows.iter().map(|r| chars(&r.2)).max().unwrap_or(0);
+    let room = width.saturating_sub(label_w + text_w + 2).max(4);
+    let total =
+        |r: &(String, Vec<f64>, String)| -> f64 { r.1.iter().map(|v| finite(*v).max(0.0)).sum() };
+    let top = rows
+        .iter()
+        .map(total)
+        .fold(0.0, f64::max)
+        .max(f64::MIN_POSITIVE);
+    let mut out = vec![
+        legend
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let c = Color::SERIES[i % Color::SERIES.len()];
+                format!("{} {name}", pal.paint(c, &pal.fill(i).to_string()))
+            })
+            .collect::<Vec<_>>()
+            .join("  "),
+    ];
+    for r in rows {
+        let t = total(r);
+        let mut cells = ((t / top) * room as f64).round() as usize;
+        if t > 0.0 {
+            cells = cells.max(1);
+        }
+        let parts = apportion(&r.1, cells);
+        let mut b = String::new();
+        for (i, n) in parts.iter().enumerate() {
+            let c = Color::SERIES[i % Color::SERIES.len()];
+            b.push_str(&pal.paint(c, &pal.fill(i).to_string().repeat(*n)));
+        }
+        let gap = room.saturating_sub(cells);
+        out.push(
+            format!("{} {b}{} {}", pad(&r.0, label_w), " ".repeat(gap), r.2)
+                .trim_end()
+                .to_string(),
+        );
+    }
+    out
 }
 
 // --------------------------------------------------------------- sparkline
@@ -795,5 +850,21 @@ mod tests {
         assert!(t[1].ends_with("$11.30\x1b[0m"));
         assert_eq!(chars(&t[1]), chars(&t[2]));
         assert_eq!(t[2], "haiku-4-5   $0.68");
+    }
+
+    #[test]
+    fn stacked_bars_split_each_row_and_scale_to_the_largest() {
+        let rows = vec![
+            ("Mon".to_string(), vec![6.0, 2.0], "$8".to_string()),
+            ("Tue".to_string(), vec![0.0, 2.0], "$2".to_string()),
+            ("Wed".to_string(), vec![0.0, 0.0], "$0".to_string()),
+        ];
+        let legend = vec!["opus".to_string(), "haiku".to_string()];
+        let out = stacked_bars(&legend, &rows, 16, &Palette::PLAIN);
+        assert_eq!(out[0], "# opus  = haiku");
+        // 16 - 3 label - 2 text - 2 spaces = 9 cells for $8
+        assert_eq!(out[1], "Mon #######== $8");
+        assert_eq!(out[2], "Tue ==        $2");
+        assert_eq!(out[3], "Wed           $0");
     }
 }

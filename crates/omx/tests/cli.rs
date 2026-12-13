@@ -673,6 +673,16 @@ fn report_with_nothing_yet() {
     assert!(out.contains("`omx bench`"), "{out}");
 }
 
+#[test]
+fn report_browse_needs_a_terminal() {
+    let e = setup();
+    let o = e.omx(&["report", "--browse"], "");
+    assert!(!o.status.success());
+    let out = text(&o);
+    assert!(out.contains("--browse needs a terminal"), "{out}");
+    assert!(out.contains("--top N"), "{out}");
+}
+
 fn named_tool_call_sse(name: &str, args: Value) -> String {
     chunk(
         json!({"role": "assistant", "tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {"name": name, "arguments": args.to_string()}}]}),
