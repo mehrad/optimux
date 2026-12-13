@@ -158,6 +158,8 @@ pub const MIGRATIONS: &[&str] = &[
     );
     "#,
     "ALTER TABLE tasks ADD COLUMN adaptive_rule TEXT;",
+    // 5: what was asked, shortened, so reports can say what a cost was for
+    "ALTER TABLE tasks ADD COLUMN request TEXT;",
 ];
 
 /// An open database with the schema up to date.

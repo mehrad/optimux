@@ -216,9 +216,9 @@ fn chat_runs_an_approved_command_and_records_usage() {
         "{first}"
     );
     let usage = ok(&e.omx(&["usage", "--project"], ""));
-    assert!(usage.contains("Usage of alpha"), "{usage}");
+    assert!(usage.contains("Usage · alpha"), "{usage}");
     assert!(
-        usage.contains("Savings: spent $0.0022, acme/coder-pro would have cost $0.02"),
+        usage.contains("Savings: spent $0.0022; all on acme/coder-pro would have cost $0.02"),
         "{usage}"
     );
 }
@@ -647,7 +647,7 @@ fn bench_scores_the_conductor_and_report_draws_it() {
         "[1]",
         "refactor",
         "complex → simple",
-        "Cost",
+        "Spending",
     ] {
         assert!(report.contains(want), "{want}: {report}");
     }

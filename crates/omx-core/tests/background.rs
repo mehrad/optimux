@@ -252,6 +252,16 @@ async fn conversation_is_marked_chat_and_profiles_limit_tools() {
         .unwrap();
     assert!(begun.chat);
     assert_eq!(begun.role(), "simple");
+    // what was asked is kept with the task, for `omx report`
+    let request: Option<String> = store
+        .conn()
+        .query_row(
+            "SELECT request FROM tasks WHERE id = ?1",
+            [begun.task_id()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(request.as_deref(), Some("hi"));
 
     // the simple agent only has execute_bash; a write_file call is refused
     p.text(CONDUCTOR, r#"{"complexity": "simple"}"#);

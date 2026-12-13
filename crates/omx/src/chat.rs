@@ -159,8 +159,8 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         name: "/report",
-        args: "[project|bench]",
-        what: "charts of routing, cost, savings and benchmark runs (30 days)",
+        args: "[project|bench|quality] [N]",
+        what: "spending, the N most expensive requests, routing and benchmarks (30 days)",
     },
     Command {
         name: "/bench",
@@ -1485,6 +1485,11 @@ pub async fn run(app: &mut App) -> Result<()> {
                     project: arg.split_whitespace().any(|word| word == "project"),
                     bench: arg == "bench",
                     quality: arg.split_whitespace().any(|word| word == "quality"),
+                    // "/report 30": list the 30 most expensive requests
+                    top: arg
+                        .split_whitespace()
+                        .find_map(|word| word.parse().ok())
+                        .unwrap_or(omx_core::report::TOP_REQUESTS),
                     ..Default::default()
                 };
                 if let Err(e) = crate::report_cmd::run(app, &opts) {

@@ -180,6 +180,186 @@ pub fn daily(config: &Config, entries: &[Entry], days: u32, now: f64) -> Vec<Day
     out
 }
 
+/// What one model's calls in the period used and cost.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct ModelSpend {
+    pub model: String,
+    pub calls: u64,
+    pub prompt_tokens: u64,
+    /// Of `prompt_tokens`: read from the provider's cache.
+    pub cached_tokens: u64,
+    /// Of `prompt_tokens`: written to the provider's cache.
+    pub cache_write_tokens: u64,
+    pub completion_tokens: u64,
+    /// Of the calls with a known price.
+    pub cost: f64,
+    /// `cost` split by kind of token (None when the model has no price
+    /// now). Scaled to the stored costs, so it adds up to `cost`.
+    pub parts: Option<crate::pricing::CostParts>,
+    /// Calls with no known API price (plan allowance aside).
+    pub unpriced: u64,
+}
+
+/// One request (a task) and what its model calls cost.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct TaskSpend {
+    pub id: String,
+    pub ts: f64,
+    pub project: String,
+    /// "chat" or "agent".
+    pub kind: String,
+    /// The tier (or named agent) it finished on.
+    pub tier: String,
+    pub model: String,
+    pub use_case: String,
+    pub outcome: String,
+    /// What was asked, shortened; None for tasks from before omx saved it.
+    pub request: Option<String>,
+    pub calls: u64,
+    pub steps: u64,
+    pub prompt_tokens: u64,
+    pub cached_tokens: u64,
+    pub completion_tokens: u64,
+    pub cost: f64,
+    pub duration_ms: Option<u64>,
+}
+
+/// Where the period's money went, request by request.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Spending {
+    /// By model, most expensive first.
+    pub models: Vec<ModelSpend>,
+    /// The most expensive requests, most expensive first.
+    pub top: Vec<TaskSpend>,
+    /// Requests with a model call in the period, and what they cost together.
+    pub requests: u64,
+    pub requests_cost: f64,
+    /// Calls not made for a request (Conductor overhead aside, the
+    /// benchmark, suggestions ...), by role: (calls, cost).
+    pub other: BTreeMap<String, (u64, f64)>,
+}
+
+/// How many requests the report lists by cost.
+pub const TOP_REQUESTS: usize = 10;
+
+pub fn spending(store: &Store, config: &Config, entries: &[Entry], top: usize) -> Result<Spending> {
+    let mut models: BTreeMap<String, ModelSpend> = BTreeMap::new();
+    let mut raw_parts: BTreeMap<String, crate::pricing::CostParts> = BTreeMap::new();
+    let mut tasks: BTreeMap<String, TaskSpend> = BTreeMap::new();
+    let mut other: BTreeMap<String, (u64, f64)> = BTreeMap::new();
+    for e in entries {
+        let m = models.entry(e.model.clone()).or_insert_with(|| ModelSpend {
+            model: e.model.clone(),
+            ..Default::default()
+        });
+        m.calls += 1;
+        m.prompt_tokens += e.usage.prompt_tokens;
+        m.cached_tokens += e.usage.cached_tokens;
+        m.cache_write_tokens += e.usage.cache_write_tokens;
+        m.completion_tokens += e.usage.completion_tokens;
+        match e.cost {
+            Some(c) => {
+                m.cost += c;
+                if let (_, Some(p)) = crate::pricing::prices_for(config, &e.model) {
+                    raw_parts
+                        .entry(e.model.clone())
+                        .or_default()
+                        .add(&crate::pricing::cost_parts(&p, &e.usage));
+                }
+            }
+            None if !crate::pricing::is_subscription(&e.model) => m.unpriced += 1,
+            None => {}
+        }
+        let cost = e.cost.unwrap_or(0.0);
+        match &e.task_id {
+            Some(id) => {
+                let t = tasks.entry(id.clone()).or_insert_with(|| TaskSpend {
+                    id: id.clone(),
+                    ..Default::default()
+                });
+                t.calls += 1;
+                t.prompt_tokens += e.usage.prompt_tokens;
+                t.cached_tokens += e.usage.cached_tokens;
+                t.completion_tokens += e.usage.completion_tokens;
+                t.cost += cost;
+            }
+            None => {
+                let o = other.entry(e.role.clone()).or_default();
+                o.0 += 1;
+                o.1 += cost;
+            }
+        }
+    }
+    for (model, parts) in raw_parts {
+        let m = models
+            .get_mut(&model)
+            .expect("a model with parts has calls");
+        let total = parts.total();
+        // the stored costs are what was charged; today's prices only split them
+        let k = if total > 0.0 { m.cost / total } else { 0.0 };
+        m.parts = Some(crate::pricing::CostParts {
+            input: parts.input * k,
+            cache_read: parts.cache_read * k,
+            cache_write: parts.cache_write * k,
+            output: parts.output * k,
+        });
+    }
+    let mut models: Vec<ModelSpend> = models.into_values().collect();
+    models.sort_by(|a, b| b.cost.total_cmp(&a.cost).then(b.calls.cmp(&a.calls)));
+    let requests = tasks.len() as u64;
+    let requests_cost = tasks.values().map(|t| t.cost).sum();
+    let mut ranked: Vec<TaskSpend> = tasks.into_values().collect();
+    ranked.sort_by(|a, b| {
+        b.cost
+            .total_cmp(&a.cost)
+            .then(b.prompt_tokens.cmp(&a.prompt_tokens))
+    });
+    ranked.truncate(top);
+    let mut stmt = store.conn().prepare(
+        "SELECT ts, project, kind, tier, model, use_case, outcome, request, steps, duration_ms
+         FROM tasks WHERE id = ?1",
+    )?;
+    for t in &mut ranked {
+        let row = stmt.query_row(params![t.id], |r| {
+            Ok((
+                r.get::<_, f64>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, Option<i64>>(8)?,
+                r.get::<_, Option<i64>>(9)?,
+            ))
+        });
+        match row {
+            Ok((ts, project, kind, tier, model, use_case, outcome, request, steps, ms)) => {
+                t.ts = ts;
+                t.project = project.unwrap_or_default();
+                t.kind = kind.unwrap_or_default();
+                t.tier = tier.unwrap_or_default();
+                t.model = model.unwrap_or_default();
+                t.use_case = use_case.unwrap_or_default();
+                t.outcome = outcome.unwrap_or_else(|| "running".into());
+                t.request = request.filter(|r| !r.trim().is_empty());
+                t.steps = steps.unwrap_or(0).max(0) as u64;
+                t.duration_ms = ms.map(|d| d.max(0) as u64);
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(Spending {
+        models,
+        top: ranked,
+        requests,
+        requests_cost,
+        other,
+    })
+}
+
 /// Everything `omx report` shows.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Report {
@@ -197,6 +377,8 @@ pub struct Report {
     pub bench_runs: Vec<RunRow>,
     pub quality: Vec<crate::quality::Summary>,
     pub recommendations: Vec<crate::quality::Recommendation>,
+    /// By model, and the most expensive requests.
+    pub spending: Spending,
 }
 
 impl Report {
@@ -213,6 +395,18 @@ pub fn build(
     project: Option<&str>,
     days: u32,
     now: f64,
+) -> Result<Report> {
+    build_top(store, config, project, days, now, TOP_REQUESTS)
+}
+
+/// [`build`], listing the `top` most expensive requests.
+pub fn build_top(
+    store: &Store,
+    config: &Config,
+    project: Option<&str>,
+    days: u32,
+    now: f64,
+    top: usize,
 ) -> Result<Report> {
     let days = days.max(1);
     let since = local_date(now)
@@ -247,6 +441,7 @@ pub fn build(
             Some(key) => crate::quality::recommendations(store, config, key, now)?,
             None => Vec::new(),
         },
+        spending: spending(store, config, &entries, top)?,
     })
 }
 
@@ -416,5 +611,55 @@ mod tests {
         assert_eq!(r.daily.last().unwrap().unpriced, 1);
         assert!((r.saved() - 9.0).abs() < 1e-9);
         assert_eq!(r.bench_runs.len(), 1);
+    }
+
+    #[test]
+    fn spending_ranks_requests_and_splits_cost() {
+        let s = Store::open_in_memory().unwrap();
+        let mut c = priced();
+        c.models
+            .get_mut("strong")
+            .unwrap()
+            .cached_input_cost_per_mtok = Some(1.0);
+        let now = store::now();
+        task(&s, "big", now, "complex", Some("complex"), None, "ok");
+        task(&s, "small", now, "simple", Some("simple"), None, "ok");
+        s.conn()
+            .execute(
+                "UPDATE tasks SET request = 'fix the router', steps = 3, duration_ms = 61000 WHERE id = 'big'",
+                [],
+            )
+            .unwrap();
+        let call = |task: Option<&str>, role: &str, model: &str, cached: u64| {
+            let mut e = entry(&c, now, role, model);
+            e.task_id = task.map(str::to_string);
+            e.usage.cached_tokens = cached;
+            e.usage.completion_tokens = 100_000;
+            e.cost = crate::pricing::cost_for(&c, model, &e.usage);
+            e
+        };
+        let entries = vec![
+            call(Some("big"), "complex", "strong", 500_000),
+            call(Some("big"), "complex", "strong", 0),
+            call(Some("small"), "simple", "cheap", 0),
+            call(None, "bench", "cheap", 0),
+        ];
+        let sp = spending(&s, &c, &entries, 1).unwrap();
+        assert_eq!((sp.requests, sp.top.len()), (2, 1));
+        let big = &sp.top[0];
+        assert_eq!(big.id, "big");
+        assert_eq!(big.calls, 2);
+        assert_eq!(big.request.as_deref(), Some("fix the router"));
+        assert_eq!((big.steps, big.duration_ms), (3, Some(61000)));
+        assert_eq!(big.tier, "complex");
+        // 1M fresh + 0.5M fresh + 0.5M cached at $10/$1, 0.2M out at $10
+        assert!((big.cost - (15.0 + 0.5 + 2.0)).abs() < 1e-9);
+        assert_eq!(sp.other["bench"].0, 1);
+        let strong = &sp.models[0];
+        assert_eq!(strong.model, "strong");
+        let p = strong.parts.unwrap();
+        assert!((p.total() - strong.cost).abs() < 1e-9);
+        assert!((p.cache_read - 0.5).abs() < 1e-9);
+        assert!((p.output - 2.0).abs() < 1e-9);
     }
 }

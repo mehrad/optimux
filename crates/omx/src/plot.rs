@@ -109,8 +109,30 @@ pub fn term_width() -> usize {
         .clamp(40, 120)
 }
 
+/// Columns `s` takes on screen (color codes take none).
+pub fn width_of(s: &str) -> usize {
+    chars(s)
+}
+
 fn chars(s: &str) -> usize {
-    unicode_width::UnicodeWidthStr::width(s)
+    if !s.contains('\x1b') {
+        return unicode_width::UnicodeWidthStr::width(s);
+    }
+    let mut plain = String::with_capacity(s.len());
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c == '\x1b' {
+            // CSI: ESC [ ... final byte in @..~
+            for d in it.by_ref() {
+                if ('@'..='~').contains(&d) && d != '[' {
+                    break;
+                }
+            }
+        } else {
+            plain.push(c);
+        }
+    }
+    unicode_width::UnicodeWidthStr::width(plain.as_str())
 }
 
 fn pad(s: &str, w: usize) -> String {
@@ -119,6 +141,54 @@ fn pad(s: &str, w: usize) -> String {
 
 fn finite(v: f64) -> f64 {
     if v.is_finite() { v } else { 0.0 }
+}
+
+// ------------------------------------------------------------------- table
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Align {
+    Left,
+    Right,
+}
+
+/// Rows under a dim header, each column as wide as its widest cell, two
+/// spaces apart. Cells may be colored. `align` gives each column's side
+/// (missing ones are left).
+pub fn table(header: &[&str], align: &[Align], rows: &[Vec<String>], pal: &Palette) -> Vec<String> {
+    let cols = header
+        .len()
+        .max(rows.iter().map(Vec::len).max().unwrap_or(0));
+    let mut w = vec![0; cols];
+    for (i, h) in header.iter().enumerate() {
+        w[i] = chars(h);
+    }
+    for r in rows {
+        for (i, c) in r.iter().enumerate() {
+            w[i] = w[i].max(chars(c));
+        }
+    }
+    let line = |cells: Vec<String>| -> String {
+        let mut out = Vec::with_capacity(cols);
+        for (i, c) in cells.iter().enumerate() {
+            let gap = " ".repeat(w[i].saturating_sub(chars(c)));
+            out.push(match align.get(i).copied().unwrap_or(Align::Left) {
+                Align::Left => format!("{c}{gap}"),
+                Align::Right => format!("{gap}{c}"),
+            });
+        }
+        out.join("  ").trim_end().to_string()
+    };
+    let mut out = Vec::with_capacity(rows.len() + 1);
+    if !header.is_empty() {
+        let h = line(header.iter().map(|h| h.to_string()).collect());
+        out.push(pal.dim(&h));
+    }
+    for r in rows {
+        let mut cells = r.clone();
+        cells.resize(cols, String::new());
+        out.push(line(cells));
+    }
+    out
 }
 
 // -------------------------------------------------------------------- bars
@@ -701,5 +771,29 @@ mod tests {
         // an empty row doesn't divide by zero
         let z = matrix(&[[0; 3]; 3], &labels, &Palette::UNICODE);
         assert!(z[2].contains("[0]"), "{z:?}");
+    }
+
+    #[test]
+    fn table_aligns_columns_and_ignores_color() {
+        let pal = Palette::PLAIN;
+        let colored = Palette {
+            color: true,
+            unicode: true,
+        };
+        let rows = vec![
+            vec!["opus".into(), colored.paint(Color::Blue, "$11.30")],
+            vec!["haiku-4-5".into(), "$0.68".into()],
+        ];
+        let t = table(
+            &["model", "cost"],
+            &[Align::Left, Align::Right],
+            &rows,
+            &pal,
+        );
+        assert_eq!(t[0], "model        cost");
+        assert!(t[1].starts_with("opus       "));
+        assert!(t[1].ends_with("$11.30\x1b[0m"));
+        assert_eq!(chars(&t[1]), chars(&t[2]));
+        assert_eq!(t[2], "haiku-4-5   $0.68");
     }
 }
