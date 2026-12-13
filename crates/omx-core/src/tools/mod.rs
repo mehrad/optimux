@@ -196,6 +196,8 @@ pub enum Event {
     RoutingFinished,
     /// The turn's answer is complete (one per model call that ended in text).
     Done,
+    /// A message the user sent this agent while it worked, now read.
+    MessageRead(String),
 }
 
 /// What a stuck or failing request should do next.
@@ -227,6 +229,12 @@ pub trait Ui: Send {
     async fn step_limit(&mut self, limit: StepLimit) -> LimitChoice;
     /// Move the request from `model` to the costlier `alt`? `why` says what went wrong.
     async fn allow_costlier(&mut self, model: &str, why: &str, alt: &str) -> bool;
+    /// Messages the user sent while the request runs (a background agent
+    /// told `@n …`), taken once each. They go to the model before its next
+    /// call.
+    fn inbox(&mut self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// What a tool call runs with.

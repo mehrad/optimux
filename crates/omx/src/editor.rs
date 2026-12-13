@@ -70,6 +70,16 @@ pub trait Live {
     fn suggestion(&self) -> Option<String> {
         None
     }
+    /// The background agents' numbers, in order (↓ picks one).
+    fn agents(&self) -> Vec<u32> {
+        Vec::new()
+    }
+    /// The agent picked in the strip (None: back in the input).
+    fn select(&mut self, _id: Option<u32>) {}
+    /// One line about agent `id`, shown while it is picked.
+    fn agent_summary(&self, _id: u32) -> Option<String> {
+        None
+    }
 }
 
 /// What is drawn around the input in one frame.
@@ -82,8 +92,17 @@ pub struct View {
 }
 
 /// The status bar: pieces drawn in order, separated by dots. When the
-/// terminal is too narrow, pieces with the highest number go first (0 stays).
+/// terminal is too narrow, hints ([`HINT`] and up) go first, then a piece
+/// with shorter forms (joined by [`SHORTER`]) takes the next one, then
+/// pieces with the highest number go (0 stays).
 pub type Status = Vec<(String, Tint, u8)>;
+
+/// Between the forms of a status piece, longest first.
+pub const SHORTER: char = '\u{1f}';
+
+/// Status pieces numbered this or more are hints: they go before any
+/// piece takes a shorter form.
+const HINT: u8 = 3;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Input {
@@ -139,6 +158,14 @@ pub struct State<'a> {
     answering: Option<(Vec<char>, usize)>,
     /// The suggested next message, shown while the input is empty.
     hint: Option<String>,
+    /// The agents' numbers (from [`Live::agents`]).
+    agents: Vec<u32>,
+    /// The agent picked in the strip: an index in `agents`.
+    strip: Option<usize>,
+    /// `s` was pressed in the strip: y stops the agent.
+    confirm_stop: bool,
+    /// What the picked agent is doing (from [`Live::agent_summary`]).
+    agent_note: String,
 }
 
 impl<'a> State<'a> {
@@ -155,7 +182,72 @@ impl<'a> State<'a> {
             ctrl_c: None,
             answering: None,
             hint: None,
+            agents: Vec::new(),
+            strip: None,
+            confirm_stop: false,
+            agent_note: String::new(),
         }
+    }
+
+    /// The agent picked in the strip.
+    fn picked(&self) -> Option<u32> {
+        self.strip.and_then(|i| self.agents.get(i).copied())
+    }
+
+    fn leave_strip(&mut self) {
+        self.strip = None;
+        self.confirm_stop = false;
+    }
+
+    /// A key while an agent is picked in the strip. None: the key goes to
+    /// the input as usual (typing leaves the strip).
+    fn strip_key(&mut self, code: KeyCode, ctrl: bool) -> Option<Action> {
+        let i = self.strip?;
+        let Some(&id) = self.agents.get(i) else {
+            self.leave_strip();
+            return Some(Action::Redraw);
+        };
+        if self.confirm_stop {
+            self.confirm_stop = false;
+            if matches!(code, KeyCode::Char('y') | KeyCode::Char('Y')) && !ctrl {
+                self.leave_strip();
+                return Some(Action::Submit(format!("/stop {id}")));
+            }
+            return Some(Action::Redraw);
+        }
+        let submit = |s: &mut Self, text: String| {
+            s.leave_strip();
+            Some(Action::Submit(text))
+        };
+        match code {
+            KeyCode::Left => self.strip = Some(i.saturating_sub(1)),
+            KeyCode::Right => self.strip = Some((i + 1).min(self.agents.len() - 1)),
+            KeyCode::Esc | KeyCode::Up => self.leave_strip(),
+            KeyCode::Char('c') if ctrl => self.leave_strip(),
+            KeyCode::Enter => return submit(self, format!("/agent {id}")),
+            KeyCode::Char('o') => return submit(self, format!("/agent {id} output")),
+            KeyCode::Char('s') => self.confirm_stop = true,
+            KeyCode::Char('c') => {
+                let other = self
+                    .agents
+                    .get(i + 1)
+                    .or_else(|| i.checked_sub(1).and_then(|j| self.agents.get(j)));
+                return match other {
+                    Some(&other) => submit(self, format!("/compare {id} {other}")),
+                    None => Some(Action::Nothing),
+                };
+            }
+            KeyCode::Char('@') => {
+                self.leave_strip();
+                self.set_text(format!("@{id} ").chars().collect());
+            }
+            KeyCode::Down | KeyCode::Tab => return Some(Action::Nothing),
+            _ => {
+                self.leave_strip();
+                return None;
+            }
+        }
+        Some(Action::Redraw)
     }
 
     fn text(&self) -> String {
@@ -305,6 +397,22 @@ impl<'a> State<'a> {
         let menu = self.matches();
         if !(ctrl && key.code == KeyCode::Char('c')) {
             self.ctrl_c = None;
+        }
+        if self.strip.is_some() && self.answering.is_none() {
+            if let Some(a) = self.strip_key(key.code, ctrl) {
+                return a;
+            }
+        } else if key.code == KeyCode::Down
+            && key.modifiers.is_empty()
+            && self.answering.is_none()
+            && self.buf.is_empty()
+            && self.hist.is_none()
+            && menu.is_empty()
+            && !self.agents.is_empty()
+        {
+            // ↓ from an empty input: the agents in the status bar
+            self.strip = Some(self.agents.len() - 1);
+            return Action::Redraw;
         }
         if self.answering.is_some() {
             match key.code {
@@ -514,6 +622,12 @@ impl<'a> State<'a> {
                         let text = fit(h, room.saturating_sub(tab.width()));
                         line.push_str(&p.tint(Tint::Dim, &format!("{text}{tab}")));
                     }
+                    (None, None) if self.strip.is_some() => {
+                        line.push_str(&p.tint(Tint::Dim, &fit("← → pick an agent", room)))
+                    }
+                    (None, None) if !self.agents.is_empty() => line.push_str(
+                        &p.tint(Tint::Dim, &fit(&format!("{PLACEHOLDER} · ↓ agents"), room)),
+                    ),
                     (None, None) => line.push_str(&p.tint(Tint::Dim, &fit(PLACEHOLDER, room))),
                 }
             }
@@ -540,6 +654,29 @@ impl<'a> State<'a> {
                     format!("  {}  {}", name, p.tint(Tint::Dim, &what))
                 });
             }
+        } else if let Some(id) = self.picked() {
+            // the keys matter most: the agent's summary goes first, then
+            // the long names
+            let room = max.saturating_sub(2);
+            let line = if self.confirm_stop {
+                format!("Stop #{id}? y stops it · any other key keeps it")
+            } else {
+                let keys = "Enter log · o output · s stop · c compare · @ message · Esc back";
+                let with_note = format!("{} · {keys}", self.agent_note);
+                if !self.agent_note.is_empty() && with_note.width() <= room {
+                    with_note
+                } else if keys.width() <= room {
+                    keys.to_string()
+                } else {
+                    format!("#{id}: Enter log · o out · s stop · c cmp · @ msg · Esc")
+                }
+            };
+            let tint = if self.confirm_stop {
+                Tint::Yellow
+            } else {
+                Tint::Dim
+            };
+            lines.push(p.tint(tint, &fit(&format!("  {line}"), max)));
         } else if self.ctrl_c.is_some() {
             lines.push(p.tint(Tint::Dim, "  Press Ctrl-C again to leave"));
         } else if asking.is_some() {
@@ -584,36 +721,60 @@ fn fit(s: &str, cols: usize) -> String {
 
 fn status_lines(status: &Status, max: usize, p: &Painter) -> Vec<String> {
     let sep = " · ";
-    let mut kept: Vec<&(String, Tint, u8)> = status.iter().collect();
-    let width = |k: &[&(String, Tint, u8)]| {
-        2 + k.iter().map(|(t, ..)| t.width()).sum::<usize>()
+    // each piece's forms, longest first, and the one in use
+    let mut kept: Vec<(Vec<&str>, usize, Tint, u8)> = status
+        .iter()
+        .map(|(t, tint, n)| (t.split(SHORTER).collect(), 0, *tint, *n))
+        .collect();
+    let width = |k: &[(Vec<&str>, usize, Tint, u8)]| {
+        2 + k.iter().map(|(f, at, ..)| f[*at].width()).sum::<usize>()
             + sep.width() * k.len().saturating_sub(1)
     };
     while width(&kept) > max {
+        // hints (3 and up) go first, then a piece takes a shorter form,
+        // then the rest go, highest number first
+        if let Some(i) = (0..kept.len())
+            .filter(|&i| kept[i].3 >= HINT)
+            .max_by_key(|&i| (kept[i].3, i))
+        {
+            kept.remove(i);
+            continue;
+        }
+        if let Some(i) = (0..kept.len())
+            .filter(|&i| kept[i].1 + 1 < kept[i].0.len())
+            .max_by_key(|&i| (kept[i].3, i))
+        {
+            kept[i].1 += 1;
+            continue;
+        }
         let Some(i) = (0..kept.len())
-            .filter(|&i| kept[i].2 > 0)
-            .max_by_key(|&i| (kept[i].2, i))
+            .filter(|&i| kept[i].3 > 0)
+            .max_by_key(|&i| (kept[i].3, i))
         else {
             break;
         };
         kept.remove(i);
     }
+    let kept: Vec<(String, Tint)> = kept
+        .into_iter()
+        .map(|(f, at, tint, _)| (f[at].to_string(), tint))
+        .collect();
     let mut lines = Vec::new();
     let mut line = String::from("  ");
     let mut used = 2;
-    for (text, tint, _) in kept {
+    for (text, tint) in kept {
         if used > 2 && used + sep.width() + text.width() > max {
             lines.push(line);
             line = String::from("  ");
             used = 2;
         }
         let extra = if used == 2 { 0 } else { sep.width() };
-        let text = fit(text, max - used - extra);
+        let text = fit(&text, max - used - extra);
         if extra > 0 {
             line.push_str(&p.tint(Tint::Dim, sep));
         }
         used += extra + text.width();
-        line.push_str(&p.tint(*tint, &text));
+        line.push_str(&p.tint(tint, &text));
     }
     lines.push(line);
     lines
@@ -779,6 +940,15 @@ pub fn read(state: &mut State, live: &mut dyn Live) -> std::io::Result<Input> {
         } else {
             None
         };
+        state.agents = live.agents();
+        if state.strip.is_some_and(|i| i >= state.agents.len()) {
+            state.leave_strip();
+        }
+        let picked = state.picked();
+        live.select(picked);
+        state.agent_note = picked
+            .and_then(|id| live.agent_summary(id))
+            .unwrap_or_default();
         *view = View {
             status: live.status(),
             panel: live.panel(ticks),
@@ -829,7 +999,13 @@ pub fn read(state: &mut State, live: &mut dyn Live) -> std::io::Result<Input> {
             draw(&mut out, state, &view, colors, &mut drawn)?;
             continue;
         }
-        match state.apply(ev) {
+        let was = state.picked();
+        let action = state.apply(ev);
+        if state.picked() != was {
+            // the strip's pick shows in the status bar
+            refresh(state, live, &mut view, ticks, &hidden, last_key);
+        }
+        match action {
             Action::Nothing => {}
             Action::Redraw => {
                 // the line was emptied: a waiting question may take it now
@@ -1199,5 +1375,172 @@ mod tests {
             lines[4].contains("An agent is waiting for you"),
             "{lines:?}"
         );
+    }
+
+    fn with_agents(s: &mut State, ids: &[u32]) {
+        s.agents = ids.to_vec();
+    }
+
+    #[test]
+    fn strip_keys_pick_and_open_an_agent() {
+        let mut s = State::new(CMDS, &[]);
+        // no agents: ↓ does nothing
+        assert_eq!(s.apply(key(KeyCode::Down)), Action::Nothing);
+        with_agents(&mut s, &[6, 7]);
+        assert_eq!(s.apply(key(KeyCode::Down)), Action::Redraw);
+        // the newest agent is picked first
+        assert_eq!(s.picked(), Some(7));
+        s.apply(key(KeyCode::Left));
+        assert_eq!(s.picked(), Some(6));
+        s.apply(key(KeyCode::Left));
+        assert_eq!(s.picked(), Some(6));
+        s.apply(key(KeyCode::Right));
+        assert_eq!(
+            s.apply(key(KeyCode::Enter)),
+            Action::Submit("/agent 7".into())
+        );
+        assert_eq!(s.picked(), None);
+        s.apply(key(KeyCode::Down));
+        assert_eq!(
+            s.apply(key(KeyCode::Char('o'))),
+            Action::Submit("/agent 7 output".into())
+        );
+        s.apply(key(KeyCode::Down));
+        // the last agent compares with the one before
+        assert_eq!(
+            s.apply(key(KeyCode::Char('c'))),
+            Action::Submit("/compare 7 6".into())
+        );
+        s.apply(key(KeyCode::Down));
+        s.apply(key(KeyCode::Left));
+        assert_eq!(
+            s.apply(key(KeyCode::Char('c'))),
+            Action::Submit("/compare 6 7".into())
+        );
+        // @ starts a message to it
+        s.apply(key(KeyCode::Down));
+        s.apply(key(KeyCode::Char('@')));
+        assert_eq!((s.text(), s.picked()), ("@7 ".to_string(), None));
+        // Esc and ↑ go back; typing leaves the strip and types
+        let mut s = State::new(CMDS, &[]);
+        with_agents(&mut s, &[1]);
+        s.apply(key(KeyCode::Down));
+        s.apply(key(KeyCode::Esc));
+        assert_eq!(s.picked(), None);
+        s.apply(key(KeyCode::Down));
+        s.apply(key(KeyCode::Up));
+        assert_eq!(s.picked(), None);
+        s.apply(key(KeyCode::Down));
+        s.apply(key(KeyCode::Char('h')));
+        assert_eq!((s.text(), s.picked()), ("h".to_string(), None));
+        // the line under the input says what the keys do
+        let mut s = State::new(CMDS, &[]);
+        with_agents(&mut s, &[1]);
+        s.apply(key(KeyCode::Down));
+        s.agent_note = "#1 simple · running · fix it".into();
+        let (lines, ..) = s.frame(160, &View::default(), Colors::None);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("#1 simple · running · fix it · Enter log · o output")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn strip_does_not_take_tab_or_history() {
+        let history = vec!["earlier".to_string()];
+        let mut s = State::new(CMDS, &history);
+        with_agents(&mut s, &[1]);
+        s.hint = Some("Run the tests".into());
+        // Tab takes the suggestion
+        s.apply(key(KeyCode::Tab));
+        assert_eq!(s.text(), "Run the tests");
+        // with text in the input, ↓ is not the strip
+        s.apply(key(KeyCode::Down));
+        assert_eq!(s.picked(), None);
+        // ↑ browses history; ↓ then goes back through it, not to the strip
+        let mut s = State::new(CMDS, &history);
+        with_agents(&mut s, &[1]);
+        s.apply(key(KeyCode::Up));
+        assert_eq!(s.text(), "earlier");
+        s.apply(key(KeyCode::Down));
+        assert_eq!((s.text(), s.picked()), (String::new(), None));
+        // now at the newest, empty: ↓ is the strip
+        s.apply(key(KeyCode::Down));
+        assert_eq!(s.picked(), Some(1));
+        // the placeholder says so when there are agents
+        let s = State::new(CMDS, &[]);
+        let mut t = State::new(CMDS, &[]);
+        with_agents(&mut t, &[1]);
+        let (a, ..) = s.frame(160, &View::default(), Colors::None);
+        let (b, ..) = t.frame(160, &View::default(), Colors::None);
+        assert!(
+            !a[1].contains("↓ agents") && b[1].contains("↓ agents"),
+            "{b:?}"
+        );
+    }
+
+    #[test]
+    fn strip_stop_asks_first() {
+        let mut s = State::new(CMDS, &[]);
+        with_agents(&mut s, &[6]);
+        s.apply(key(KeyCode::Down));
+        assert_eq!(s.apply(key(KeyCode::Char('s'))), Action::Redraw);
+        let (lines, ..) = s.frame(80, &View::default(), Colors::None);
+        assert!(
+            lines.iter().any(|l| l.contains("Stop #6? y stops it")),
+            "{lines:?}"
+        );
+        // anything but y keeps it, and stays in the strip
+        assert_eq!(s.apply(key(KeyCode::Char('n'))), Action::Redraw);
+        assert_eq!(s.picked(), Some(6));
+        s.apply(key(KeyCode::Char('s')));
+        assert_eq!(
+            s.apply(key(KeyCode::Char('y'))),
+            Action::Submit("/stop 6".into())
+        );
+        assert_eq!(s.picked(), None);
+    }
+
+    #[test]
+    fn a_piece_takes_its_shorter_forms_before_others_go() {
+        let s = State::new(CMDS, &[]);
+        let strip = format!(
+            "#6 search ◐ 3 calls → #7 answer · queued{SHORTER}#6 search ◐ → #7 answer ·{SHORTER}#6◐ → #7·"
+        );
+        let view = View {
+            status: vec![
+                ("Actions SUPERVISED".into(), Tint::Teal, 0),
+                (strip, Tint::Plain, 0),
+                ("Routing AUTO".into(), Tint::Plain, 0),
+                ("$0.0030".into(), Tint::Dim, 2),
+                ("/ for commands".into(), Tint::Dim, 4),
+            ],
+            ..Default::default()
+        };
+        let line = |w: usize| s.frame(w, &view, Colors::None).0[3].clone();
+        assert_eq!(
+            line(120),
+            "  Actions SUPERVISED · #6 search ◐ 3 calls → #7 answer · queued · Routing AUTO · $0.0030 · / for commands"
+        );
+        // a hint goes before the strip shrinks
+        assert_eq!(
+            line(105),
+            "  Actions SUPERVISED · #6 search ◐ 3 calls → #7 answer · queued · Routing AUTO · $0.0030"
+        );
+        assert_eq!(
+            line(80),
+            "  Actions SUPERVISED · #6 search ◐ → #7 answer · · Routing AUTO · $0.0030"
+        );
+        assert_eq!(
+            line(60),
+            "  Actions SUPERVISED · #6◐ → #7· · Routing AUTO · $0.0030"
+        );
+        // only then does a piece go; the strip stays, wrapping if it must
+        assert_eq!(line(49), "  Actions SUPERVISED · #6◐ → #7· · Routing AUTO");
+        let lines = s.frame(40, &view, Colors::None).0;
+        assert_eq!(lines[3], "  Actions SUPERVISED · #6◐ → #7·");
+        assert_eq!(lines[4], "  Routing AUTO");
     }
 }

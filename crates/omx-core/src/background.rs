@@ -165,6 +165,8 @@ struct ChannelUi {
     /// in an answer.
     current: String,
     last: String,
+    /// What the user sent this agent (`@n …`).
+    inbox: mpsc::UnboundedReceiver<String>,
 }
 
 impl ChannelUi {
@@ -209,18 +211,32 @@ impl Ui for ChannelUi {
         };
         matches!(self.ask(q).await, Some(Reply::Yes(true)))
     }
+
+    fn inbox(&mut self) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Ok(m) = self.inbox.try_recv() {
+            out.push(m);
+        }
+        out
+    }
 }
+
+/// The chat's side of an agent's inbox, and the agent's.
+pub type InboxTx = mpsc::UnboundedSender<String>;
+pub type InboxRx = mpsc::UnboundedReceiver<String>;
 
 /// Run `begun` as agent `id` in the background, on `session` (a copy of
 /// the chat's, so it sees the conversation). It ends with one
 /// [`AgentMsg::Done`]; aborting the handle stops it (then mark its task
-/// with [`tiers::mark_stopped`]).
+/// with [`tiers::mark_stopped`]). Messages sent on `inbox`'s other side
+/// reach the model before its next call.
 pub fn spawn(
     env: AgentEnv,
     id: AgentId,
     mut session: Session,
     mut begun: Begun,
     tx: AgentTx,
+    inbox: InboxRx,
 ) -> JoinHandle<()> {
     begun.agent = true;
     tokio::spawn(async move {
@@ -230,6 +246,7 @@ pub fn spawn(
             tx: tx.clone(),
             current: String::new(),
             last: String::new(),
+            inbox,
         };
         let run = async {
             let mut store = Store::open(&env.db)?;

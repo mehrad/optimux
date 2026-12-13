@@ -7,8 +7,17 @@
 //! A split then costs one planner call: the strong model breaks the task
 //! into parts, each with its own files, using the recent conversation and
 //! the agents' reports as context (so "split the plan from #3" works).
+//!
+//! A chain (`chain`) runs its agents one after another: each stage starts
+//! when the one before it reports, with that report (and, for a review,
+//! the changes) in its instructions. `/chain` starts one by hand.
 
+use std::sync::OnceLock;
+
+use regex::Regex;
 use serde::Deserialize;
+
+use crate::config::{ChainConfig, Config};
 
 use crate::llm::{Message, Role};
 use crate::router::Tier;
@@ -30,6 +39,8 @@ pub enum Team {
     Split,
     /// One agent changes, another reviews read-only, at the same time.
     Pair,
+    /// Agents one after another, each from the last one's report.
+    Chain,
 }
 
 impl Team {
@@ -38,6 +49,7 @@ impl Team {
             Team::Solo => "solo",
             Team::Split => "split",
             Team::Pair => "pair",
+            Team::Chain => "chain",
         }
     }
 
@@ -46,6 +58,7 @@ impl Team {
             "solo" => Some(Team::Solo),
             "split" => Some(Team::Split),
             "pair" => Some(Team::Pair),
+            "chain" => Some(Team::Chain),
             _ => None,
         }
     }
@@ -245,6 +258,278 @@ pub fn part_note(request: &str, me: usize, parts: &[Part], ids: &[u32]) -> Strin
     s
 }
 
+/// The most stages a chain may have.
+pub const MAX_STAGES: usize = 4;
+
+/// Where a stage runs.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StageModel {
+    /// Where the Conductor put the request.
+    Routed,
+    Tier(Tier),
+    /// A named agent (`[agents.<name>]` with a model).
+    Agent(String),
+}
+
+/// What a stage may do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StageTools {
+    /// The tier's own tools.
+    Own,
+    /// Only reading.
+    ReadOnly,
+    /// Only reading, and it gets the changes of the stage before it.
+    Review,
+}
+
+/// One stage of a chain.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Stage {
+    pub title: String,
+    pub model: StageModel,
+    pub tools: StageTools,
+}
+
+impl Stage {
+    fn new(title: &str, model: StageModel, tools: StageTools) -> Self {
+        Stage {
+            title: title.into(),
+            model,
+            tools,
+        }
+    }
+
+    /// A stage by its word in `/chain search,answer`.
+    pub fn named(word: &str) -> Option<Stage> {
+        use StageModel::*;
+        use StageTools::*;
+        Some(match word {
+            "search" => Stage::new("search", Tier(crate::router::Tier::Simple), ReadOnly),
+            "plan" => Stage::new("plan", Routed, ReadOnly),
+            "answer" => Stage::new("answer", Routed, Own),
+            "code" => Stage::new("code", Routed, Own),
+            "review" => Stage::new("review", Tier(crate::router::Tier::Simple), Review),
+            _ => return None,
+        })
+    }
+
+    /// The words `/chain` knows, for its help.
+    pub const WORDS: &'static str = "search, plan, answer, code, review";
+}
+
+/// A chain: its name and stages.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Chain {
+    pub name: String,
+    pub stages: Vec<Stage>,
+}
+
+impl Chain {
+    /// "search → answer".
+    pub fn label(&self) -> String {
+        self.stages
+            .iter()
+            .map(|s| s.title.as_str())
+            .collect::<Vec<_>>()
+            .join(" → ")
+    }
+}
+
+/// The chains omx knows without any config.
+pub fn builtin_chains() -> Vec<Chain> {
+    ["search,answer", "code,review"]
+        .iter()
+        .map(|spec| {
+            let stages: Vec<Stage> = spec.split(',').filter_map(Stage::named).collect();
+            Chain {
+                name: stages[0].title.clone(),
+                stages,
+            }
+        })
+        .map(|mut c| {
+            // "search" and "review" name the chains
+            if c.name == "code" {
+                c.name = "review".into();
+            }
+            c
+        })
+        .collect()
+}
+
+fn from_config(name: &str, c: &ChainConfig) -> Chain {
+    let stages = c
+        .stages
+        .iter()
+        .map(|st| Stage {
+            title: st.title.trim().to_string(),
+            model: if !st.agent.is_empty() {
+                StageModel::Agent(st.agent.clone())
+            } else {
+                match st.tier.as_str() {
+                    "simple" => StageModel::Tier(Tier::Simple),
+                    "complex" => StageModel::Tier(Tier::Complex),
+                    _ => StageModel::Routed,
+                }
+            },
+            tools: match st.tools.as_str() {
+                "read_only" => StageTools::ReadOnly,
+                "review" => StageTools::Review,
+                _ => StageTools::Own,
+            },
+        })
+        .collect();
+    Chain {
+        name: name.to_string(),
+        stages,
+    }
+}
+
+/// The chain called `name`: one from `[chains.<name>]` first, then the
+/// built-in ones. None when there is no such chain.
+pub fn find_chain(name: &str, config: &Config) -> Option<Chain> {
+    let name = name.trim().to_lowercase();
+    if let Some(c) = config.chains.get(&name) {
+        return Some(from_config(&name, c));
+    }
+    builtin_chains().into_iter().find(|c| c.name == name)
+}
+
+/// What `/chain` was given: a chain's name, or stage words joined by
+/// commas ("search,answer"). Err says what is wrong.
+pub fn parse_chain(spec: &str, config: &Config) -> Result<Chain, String> {
+    let spec = spec.trim().to_lowercase();
+    if spec.is_empty() {
+        return Err("say which stages: /chain search,answer <task>".into());
+    }
+    if !spec.contains(',') {
+        return find_chain(&spec, config).ok_or_else(|| {
+            format!(
+                "there is no chain called '{spec}'. Use a chain's name, or stages joined by commas ({})",
+                Stage::WORDS
+            )
+        });
+    }
+    let mut stages = Vec::new();
+    for w in spec.split(',').map(str::trim) {
+        match Stage::named(w) {
+            Some(st) => stages.push(st),
+            None => {
+                return Err(format!("'{w}' isn't a stage. Stages: {}", Stage::WORDS));
+            }
+        }
+    }
+    if !(2..=MAX_STAGES).contains(&stages.len()) {
+        return Err(format!("a chain has 2 to {MAX_STAGES} stages"));
+    }
+    Ok(Chain { name: spec, stages })
+}
+
+/// The chain a configured team runs as: the first agent writes, then each
+/// of the others reviews.
+pub fn team_chain(names: &[String]) -> Chain {
+    let stages = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| Stage {
+            title: if i == 0 {
+                "code".into()
+            } else {
+                "review".into()
+            },
+            model: StageModel::Agent(n.clone()),
+            tools: if i == 0 {
+                StageTools::Own
+            } else {
+                StageTools::Review
+            },
+        })
+        .collect();
+    Chain {
+        name: "review".into(),
+        stages,
+    }
+}
+
+/// What the agent of stage `me` is told when it is made: its place in the
+/// chain. `ids[i]` is the agent number of stage `i`.
+pub fn stage_note(request: &str, me: usize, chain: &Chain, ids: &[u32]) -> String {
+    let st = &chain.stages[me];
+    let list: Vec<String> = chain
+        .stages
+        .iter()
+        .zip(ids)
+        .map(|(s, id)| format!("#{id} {}", s.title))
+        .collect();
+    let mut s = format!(
+        "You are stage {} of {} of a chain of agents ({}), working one after another on: \"{}\". Your stage: {}.\n",
+        me + 1,
+        chain.stages.len(),
+        list.join(" → "),
+        clip(request.trim(), 300),
+        st.title
+    );
+    s.push_str(match (st.title.as_str(), st.tools) {
+        ("search", _) => {
+            "Find what the next stage needs: the files, functions and facts that matter, with paths. Only \
+             read. Your report is all the next stage gets, so make it complete: paths, names and short quotes.\n"
+        }
+        ("plan", _) => {
+            "Only read, and write a short numbered plan the next stage can follow: the files and the steps.\n"
+        }
+        (_, StageTools::Review) => {
+            "Review the change the stage before you made (it is below). Only read. Report what is wrong or \
+             missing, with file and line, and say plainly if it is fine.\n"
+        }
+        (_, StageTools::ReadOnly) => "Only read; report what you found.\n",
+        _ => "",
+    });
+    if me + 1 < chain.stages.len() {
+        s.push_str(&format!(
+            "The next stage ({}) starts from your report.\n",
+            chain.stages[me + 1].title
+        ));
+    }
+    s
+}
+
+/// What a stage gets from the one before it, when it starts.
+pub fn handoff_note(from: u32, title: &str, report: &str, changes: &str) -> String {
+    let mut s = format!(
+        "The report of #{from} ({title}), the stage before you:\n{}\n",
+        clip(report.trim(), REPORT_CHARS)
+    );
+    if !changes.trim().is_empty() {
+        s.push_str(&format!(
+            "The changes #{from} made:\n{}\n",
+            clip(changes.trim(), CHANGES_CHARS)
+        ));
+    }
+    s
+}
+
+/// Characters of a stage's report the next stage gets.
+const REPORT_CHARS: usize = 6000;
+/// Characters of a stage's changes a review gets.
+const CHANGES_CHARS: usize = 12000;
+
+/// Whether `report` says its agent started or handed work to another
+/// agent, which models can't do. A heuristic: it only marks the report.
+pub fn claims_handoff(report: &str) -> bool {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| {
+        Regex::new(
+            r"(?ix)
+            \b(i|i'll|i’ll|i've|i’ve|i\s+have|i\s+will|i'm|i’m|i\s+am|we'll|we\s+will)\s+
+            (now\s+|also\s+|then\s+)?(going\s+to\s+)?
+            (dispatch(ed|ing)?|launch(ed|ing)?|spawn(ed|ing)?|start(ed|ing)?|kick(ed|ing)?\s+off|
+             delegat(e|ed|ing)|hand(ed|ing)?\s+(it|this|the\s+\w+)\s+(off\s+)?to|assign(ed|ing)?)
+            \b[^.\n]{0,60}\bagents?\b",
+        )
+        .expect("a valid pattern")
+    })
+    .is_match(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -340,9 +625,84 @@ mod tests {
 
     #[test]
     fn team_names_round_trip() {
-        for t in [Team::Solo, Team::Split, Team::Pair] {
+        for t in [Team::Solo, Team::Split, Team::Pair, Team::Chain] {
             assert_eq!(Team::parse(t.as_str()), Some(t));
         }
         assert_eq!(Team::parse("crowd"), None);
+    }
+
+    #[test]
+    fn chains_by_name_and_by_stages() {
+        let c = Config::default();
+        assert_eq!(find_chain("search", &c).unwrap().label(), "search → answer");
+        assert_eq!(find_chain("Review", &c).unwrap().label(), "code → review");
+        assert!(find_chain("nope", &c).is_none());
+        let ch = parse_chain("search,answer", &c).unwrap();
+        assert_eq!(ch.stages[0].tools, StageTools::ReadOnly);
+        assert_eq!(ch.stages[0].model, StageModel::Tier(Tier::Simple));
+        assert_eq!(ch.stages[1].model, StageModel::Routed);
+        assert!(
+            parse_chain("search,dance", &c)
+                .unwrap_err()
+                .contains("'dance'")
+        );
+        assert!(parse_chain("search", &c).is_ok());
+        assert!(parse_chain("answer", &c).is_err());
+        assert!(parse_chain("search,plan,code,review,answer", &c).is_err());
+    }
+
+    #[test]
+    fn unknown_chain_falls_back_to_solo() {
+        // the Conductor's chain name is looked up; an unknown one is no chain
+        let c = Config::default();
+        assert_eq!(find_chain("nope", &c), None);
+        assert!(find_chain("search", &c).is_some());
+    }
+
+    #[test]
+    fn configured_team_runs_as_review_chain() {
+        let ch = team_chain(&["claude".into(), "qwen".into()]);
+        assert_eq!(ch.label(), "code → review");
+        assert_eq!(ch.stages[0].model, StageModel::Agent("claude".into()));
+        assert_eq!(ch.stages[0].tools, StageTools::Own);
+        assert_eq!(ch.stages[1].model, StageModel::Agent("qwen".into()));
+        assert_eq!(ch.stages[1].tools, StageTools::Review);
+    }
+
+    #[test]
+    fn each_stage_knows_its_place() {
+        let ch = find_chain("search", &Config::default()).unwrap();
+        let first = stage_note("how is X priced?", 0, &ch, &[6, 7]);
+        assert!(first.contains("stage 1 of 2"), "{first}");
+        assert!(first.contains("#6 search → #7 answer"), "{first}");
+        assert!(first.contains("next stage (answer)"), "{first}");
+        let last = stage_note("how is X priced?", 1, &ch, &[6, 7]);
+        assert!(!last.contains("next stage"), "{last}");
+        let review = find_chain("review", &Config::default()).unwrap();
+        assert!(stage_note("t", 1, &review, &[1, 2]).contains("Review the change"));
+        let h = handoff_note(6, "search", "Found src/a.rs", "--- a\n+++ b");
+        assert!(h.contains("#6 (search)") && h.contains("Found src/a.rs") && h.contains("+++ b"));
+        assert!(!handoff_note(6, "search", "r", "").contains("changes"));
+    }
+
+    #[test]
+    fn pretend_hand_offs_are_caught() {
+        for yes in [
+            "I'll dispatch a background agent to implement the steps.",
+            "Now I'll start a background agent to begin implementing the cross-section feature.",
+            "I've loaded the doc. Now I'll dispatch a background agent (Simple Claude) to start.",
+            "I have delegated the rest to another agent.",
+            "I'm launching a sub-agent for the tests.",
+        ] {
+            assert!(claims_handoff(yes), "{yes}");
+        }
+        for no in [
+            "agent #5 wrote the guide; I didn't change any code",
+            "I started the tests and they pass.",
+            "The agent config is in agents.rs; I changed it to start at 1.",
+            "Agent #6 was dispatched earlier by you.",
+        ] {
+            assert!(!claims_handoff(no), "{no}");
+        }
     }
 }

@@ -20,15 +20,15 @@ same moment, so the reviewer looks at a project nobody has changed yet. A real c
 - **Agent strip in the status bar.** One short chip per agent of this chat, in start
   order: `#6 write ◐ 3 calls → #7 review · queued`. The state marks are ✓ done,
   ◐ running, ? waiting for you, ✗ failed, ■ stopped and · queued. A chain is joined
-  with `→` and independent agents with `·`. When the terminal is narrow, chips shrink
-  (`#6◐ #7·`) before other status items go.
+  with `→` and independent agents with `·`. The strip is never dropped: when the
+  terminal is narrow, hints go first, then the chips shrink (`#6◐ #7·`).
 - **Keyboard access.** On an empty input, ↓ (when history browsing isn't in use) moves
   into the strip. ←/→ picks an agent. Enter opens its log, `o` its output, `s` stops it
   (asks once), `c` compares it with the next agent, `@` starts a message to it, and Esc
   or ↑ goes back to the input. Tab keeps taking the suggested next message.
 - **Messages to an agent.** `@<n> <text>` (and `/tell <n> <text>`) adds the text to a
-  running agent's conversation before its next model call. A finished agent continues
-  on its session as a new task with the same number.
+  running agent's conversation before its next model call. A finished agent starts again
+  as a new task with the same number, with its earlier task and report.
 - **Ordered teams (chains).** A new team kind, `chain`: each stage starts when the stage
   before it reports, and gets that report as context. Built-in chains:
   - `search → answer`: a Simple agent with read-only tools gathers files and facts; the

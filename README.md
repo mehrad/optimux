@@ -67,16 +67,20 @@ OMX has removed the earlier ChatGPT subscription integration. If an existing rol
 | `omx memory show\|edit\|undo\|history\|export\|import` | Personal, professional and project memory, with every change versioned and undoable |
 | `omx github status\|login\|logout` | The GitHub sign-in omx uses for git |
 
-Commands inside the chat. At a terminal, typing `/` opens a menu of them that narrows as you type (↑↓ to pick, Tab to complete, Enter to run). A status bar under the input shows the mode, the router (the model the chat is on is lit) and what the chat has cost.
+Commands inside the chat. At a terminal, typing `/` opens a menu of them that narrows as you type (↑↓ to pick, Tab to complete, Enter to run). A status bar under the input shows the mode, the router (the model the chat is on is lit), what the chat has cost, and every background agent in the order it started: `#6 search ◐ 3 calls → #7 answer · queued` (◐ running, ? waiting for you, ✓ done, ✗ failed, ■ stopped, · queued; `→` joins the stages of a chain). On a narrow terminal it shrinks to `#6◐ → #7·`; with colors off it uses `* ? v x - .` and `->`.
+
+**Reaching an agent.** On an empty input, ↓ moves into the agents in the status bar. ← → picks one; Enter shows its log, `o` its latest command output, `s` stops it (y to confirm), `c` compares it with the next agent, `@` starts a message to it, and Esc or ↑ goes back to the input. Each key does what its command does.
 
 | Command | What it does |
 |---|---|
 | `/agents` | The background agents of this chat: what each works on, its status, steps and cost |
 | `/agent <n>` | Everything agent n did (commands, output, diffs) and its report |
-| `/stop <n\|all>` | Stop a background agent, or all of them |
+| `/stop <n\|all>` | Stop a background agent, or all of them. Stopping a stage of a chain stops the stages after it |
+| `@<n> <message>`, `/tell <n> <message>` | Send agent n a message. A running agent reads it before its next model call; a finished one starts again on it, with its earlier task and report |
+| `/chain <stages\|name> <task>` | Agents one after another, each starting from the last one's report: `/chain search,answer how is X priced?`. Stages: `search`, `plan`, `answer`, `code`, `review` |
 | `/pair [agent agent…] <task>` | Run one task on two (or more) named agents at once: the first makes the changes, the others only read and review |
 | `/split [task]` | Split a task into independent parts, one background agent each (2 to 4). With no task, it splits the latest plan or task in the chat |
-| `/mode teams on\|off` | Let the Conductor start a split or a pair on its own (on by default) |
+| `/mode teams on\|off` | Let the Conductor start a split, a pair or a chain on its own (on by default) |
 | `/compare <n> <n>` | The reports of agents n and n, one after the other |
 | `/simple [msg]`, `/complex [msg]` | Pin this chat to the cheap or the strong model |
 | `ultrathink` in a message | Send that message to the Complex model, thinking as hard as it can |
@@ -179,8 +183,9 @@ confirm_auto_escalate = true   # ask before a stuck request moves to Complex
 command_timeout = 120
 background_agents = true       # at a terminal, tasks run as background agents
 suggest = true                 # suggest a next message after each answer (Tab takes it)
-auto_team = true               # the Conductor may split a task across agents or start a pair (announced)
+auto_team = true               # the Conductor may split a task across agents, or start a pair or a chain (announced)
 # pair = ["claude", "gpt"]     # every complex task runs on these named agents (about twice the cost; off by default)
+team = "chain"                 # a configured team: "chain" (the first writes, then the others review its change) or "pair" (all at once)
 
 # How each tier's agent works (all optional; omx has a default for each)
 [agents.simple]
@@ -200,6 +205,14 @@ model = "anthropic/claude-sonnet-5-5"
 model = "openai/gpt-5.5"        # any model id in [models]
 max_steps = 15
 
+# Chains of your own, for /chain research <task> (2 to 4 stages; tier is
+# simple, complex or routed; agent is a named agent; tools is read_only or review)
+[chains.research]
+stages = [
+  { title = "search", tier = "simple", tools = "read_only" },
+  { title = "answer", tier = "complex" },
+]
+
 [models."anthropic/claude-sonnet-5-5"]
 env_key = "ANTHROPIC_API_KEY"
 input_cost_per_mtok = 3.0      # only needed for models the bundled price list doesn't know
@@ -218,13 +231,16 @@ A project can have its own `.omx/config.toml`, which may set only `[routing]`, t
 
 **Model groups.** Startup lists each role with its primary model and backups, or a writer and read-only reviewers. While the Conductor is waiting for a model, the terminal shows its name and elapsed time. Ordered backups run only after a failure. OMX asks before starting a paid backup and stops automatic executor failover once the model has started work. A team sends the task to each selected provider, with their usual API charges or plan usage. Teams need an interactive terminal and background agents enabled.
 
-To use two models together, open `/router complex`, select both models and choose **Work together**. The first model writes and the others review. Use the same editor to change the order. `/mode teams off` disables teams chosen by the Conductor. A team you saved for a role still runs for that role.
+To use two models together, open `/router complex`, select both models and choose **Work together**. The first model writes and the others review. They run as a chain: a reviewer starts when the change is made and gets its diff. Set `team = "pair"` under `[settings]` to run them at the same time instead. Use the same editor to change the order. A team member whose model is resting after errors moves to its tier's model, or is left out, and the chat says so; it is never started just to fail. `/mode teams off` disables teams chosen by the Conductor. A team you saved for a role still runs for that role.
 
 **Pairs.** `/pair claude gpt <task>` starts agent #n on `claude` and #n+1 on `gpt`, without asking the Conductor. The first one makes the changes. The others are reviewers: they get only the shell, and only commands that read (`ls`, `cat`, `grep`, `git diff`…) inside the project run; anything else is refused without asking you. Each reports when it's done; `/compare n n+1` shows both reports. The panel and `/agents` show them as `complex·claude` and `complex·gpt`, and `/usage` splits the cost by model.
 
 **Teams on their own.** When the Conductor routes a task, it may also say that a team would do it better. This uses the same routing call, so it costs nothing extra. The chat announces every team in color before it starts:
 - **Split:** the task has independent parts in different files, e.g. "add tests for pricing.rs, router.rs and usage.rs", or "do that plan in parallel". One planner call on the Complex model breaks it into 2 to 4 parts, with no file in two parts. It reads the recent chat and the agents' reports, so "split the plan from #3" works. Each part runs as an agent of its own tier and is told its files and who does the rest.
 - **Pair:** one risky complex change (security, data, concurrency). If a Complex team is configured, the task runs on that team. Otherwise the Complex agent makes the changes and a Simple agent reviews them, read-only.
+- **Chain:** the work needs one stage before another. `search`: a Simple agent that only reads finds the files and facts, then the routed tier answers from its report. `review`: the change is made, then a Simple agent reviews it.
+
+A request the Conductor marks as only reading (a question, a status check) always runs as one agent, even when its tier has a team. Agents can't start other agents; when a report claims it did, the chat says so under the report.
 
 If the planner finds nothing to split, one agent does the task and the chat says why. `/mode teams off` (`auto_team = false`) disables automatic team suggestions. Configured teams and the `/split` and `/pair` commands remain available.
 

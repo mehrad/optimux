@@ -15,12 +15,12 @@ use omx_core::llm::{Message, Provider};
 use omx_core::providers::{Cooldowns, RETRY_DELAY};
 use omx_core::router::Tier;
 use omx_core::security::SecretMask;
-use omx_core::team::{self, Team};
+use omx_core::team::{self, Stage, StageModel, StageTools, Team};
 use omx_core::tiers::{self, Session};
 use omx_core::tools::{Answer, Ask, Event, LimitChoice, StepLimit, ToolEnv, Ui, bash};
 use omx_core::{memory, quality, usage};
 
-use crate::agents::Hub;
+use crate::agents::{Hub, Sent};
 use crate::app::App;
 use crate::editor::{self, Command, Live, Prompt, Status, Tint};
 use crate::hint::{HintEnv, Hints};
@@ -131,6 +131,16 @@ pub const COMMANDS: &[Command] = &[
         name: "/split",
         args: "[task]",
         what: "split a task (or the latest plan in the chat) across agents at once",
+    },
+    Command {
+        name: "/chain",
+        args: "<search,answer|name> <task>",
+        what: "agents one after another, each from the last one's report",
+    },
+    Command {
+        name: "/tell",
+        args: "<n> <message>",
+        what: "send a message to an agent (or type @n <message>)",
     },
     Command {
         name: "/compare",
@@ -318,6 +328,150 @@ enum Kind {
     Pair,
     /// One agent per part.
     Split(Vec<omx_core::team::Part>),
+    /// One agent per stage, one after another.
+    Chain(team::Chain),
+}
+
+/// Which team a request gets, before any agent is made.
+#[derive(Debug, PartialEq)]
+enum Plan {
+    Solo,
+    Split,
+    /// The Conductor's pair: Complex changes, Simple reviews.
+    ConductorPair,
+    /// A tier's configured team, all at once.
+    ConfiguredPair(Vec<String>),
+    /// A chain; true when it is the tier's configured team.
+    Chain(team::Chain, bool),
+}
+
+/// The team for a request: `team` and `chain` are what was asked for (by
+/// the user or the Conductor), `read_only` the Conductor's word that it
+/// only reads (then always one agent), `tier` where it was routed.
+fn team_plan(
+    team: Team,
+    chain: Option<&str>,
+    read_only: bool,
+    tier: Option<Tier>,
+    config: &omx_core::config::Config,
+) -> Plan {
+    if read_only {
+        return Plan::Solo;
+    }
+    if team == Team::Split {
+        return Plan::Split;
+    }
+    if team == Team::Chain
+        && let Some(c) = chain.and_then(|name| team::find_chain(name, config))
+    {
+        return Plan::Chain(c, false);
+    }
+    let Some(tier) = tier else {
+        return Plan::Solo;
+    };
+    let names = config.team(tier.as_str());
+    if !names.is_empty() {
+        return match config.settings.team {
+            omx_core::config::TeamRun::Pair => Plan::ConfiguredPair(names.to_vec()),
+            omx_core::config::TeamRun::Chain => Plan::Chain(team::team_chain(names), true),
+        };
+    }
+    if team == Team::Pair && tier == Tier::Complex {
+        return Plan::ConductorPair;
+    }
+    Plan::Solo
+}
+
+/// How long until `model` can answer again ("~59s"), or None when it can.
+fn resting(cooldowns: &Cooldowns, model: &str) -> Option<String> {
+    let info = cooldowns.cooldown(model)?;
+    Some(match info.retry_after {
+        Some(s) => format!("~{}s", s.ceil() as u64),
+        None => "a while".into(),
+    })
+}
+
+/// The stages that can run now: a named agent whose model is resting
+/// moves to its tier (when that can answer) or is left out, and so is a
+/// tier stage none of whose models can answer. A routed stage always stays
+/// (it falls back as it runs). Returns the stages and a line per change.
+fn keep_available(
+    stages: Vec<Stage>,
+    tier: Tier,
+    config: &omx_core::config::Config,
+    cooldowns: &Cooldowns,
+) -> (Vec<Stage>, Vec<String>) {
+    let tier_up = |t: Tier| {
+        let primary = tiers::model_of(&config.routing, t);
+        std::iter::once(primary)
+            .chain(config.backups(t.as_str()).iter().map(String::as_str))
+            .any(|m| !m.is_empty() && cooldowns.is_available(m))
+    };
+    let mut kept = Vec::new();
+    let mut notes = Vec::new();
+    for mut st in stages {
+        match &st.model {
+            StageModel::Routed => {}
+            StageModel::Tier(t) => {
+                if !tier_up(*t) {
+                    let model = tiers::model_of(&config.routing, *t);
+                    let wait = resting(cooldowns, model).unwrap_or_else(|| "a while".into());
+                    notes.push(format!(
+                        "· {} is resting ({wait}), so the {} stage is skipped.",
+                        short_model(model),
+                        st.title
+                    ));
+                    continue;
+                }
+            }
+            StageModel::Agent(name) => {
+                let model = config
+                    .agents
+                    .get(name)
+                    .map(|p| p.model.clone())
+                    .unwrap_or_default();
+                if let Some(wait) = resting(cooldowns, &model) {
+                    if tier_up(tier) {
+                        notes.push(format!(
+                            "· {} is resting ({wait}), so the {} stage runs on the {} tier.",
+                            short_model(&model),
+                            st.title,
+                            tier.as_str()
+                        ));
+                        st.model = StageModel::Tier(tier);
+                    } else {
+                        notes.push(format!(
+                            "· {} is resting ({wait}), so the {} stage is skipped.",
+                            short_model(&model),
+                            st.title
+                        ));
+                        continue;
+                    }
+                }
+            }
+        }
+        kept.push(st);
+    }
+    (kept, notes)
+}
+
+/// The agents of a pair that can answer now, and a line for each left out.
+fn available_profiles(
+    profiles: Vec<(String, String)>,
+    cooldowns: &Cooldowns,
+) -> (Vec<(String, String)>, Vec<String>) {
+    let mut kept = Vec::new();
+    let mut notes = Vec::new();
+    for (name, model) in profiles {
+        match resting(cooldowns, &model) {
+            Some(wait) => notes.push(format!(
+                "· {} is resting ({wait}), so {name} is left out of the team.",
+                short_model(&model)
+            )),
+            None => kept.push((name, model)),
+        }
+    }
+    (kept, notes)
 }
 
 /// The headline of a team announcement: who started it, and why.
@@ -342,13 +496,38 @@ fn team_headline(kind: &Kind, why: Why, n: usize) -> String {
                 "◆ Team: a pair takes this task: one changes, the others review.".to_string()
             }
         },
+        Kind::Chain(c) => match why {
+            Why::Conductor => format!(
+                "◆ Chain: the Conductor runs this as {}. Each stage starts from the last one's report.",
+                c.label()
+            ),
+            Why::Setting => format!(
+                "◆ Chain: your configured models take this task, {}. The review starts when the change is made.",
+                c.label()
+            ),
+            Why::Asked => format!(
+                "◆ Chain: {}. Each stage starts from the last one's report.",
+                c.label()
+            ),
+        },
         Kind::Solo => String::new(),
     }
 }
 
 /// The last line of a team announcement: how to follow and stop them.
-fn team_footer(ids: &[u32], why: Why) -> String {
+fn team_footer(ids: &[u32], why: Why, chain: bool) -> String {
     let list: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+    if chain {
+        let mut s = format!(
+            "   They run one after another and report here. ↓ on an empty input picks one; @{} <message> \
+             talks to it; /stop {} stops the chain.",
+            ids[0], ids[0]
+        );
+        if why == Why::Conductor {
+            s.push_str(" /mode teams off: one agent per task.");
+        }
+        return s;
+    }
     let mut s = format!(
         "   They work at the same time and report here. /agents lists them, /compare {} shows their reports \
          together, /stop all stops them.",
@@ -558,6 +737,8 @@ impl Ui for TerminalUi {
                 let s = self.style.dim(&format!("· {n}"));
                 self.line(&s);
             }
+            // the chat's own turn has no inbox
+            Event::MessageRead(_) => {}
             Event::Done => {
                 self.has_answer = true;
                 self.newline();
@@ -945,6 +1126,8 @@ impl Live for LiveChat<'_> {
         if changed {
             self.status = None; // the cost may have moved
         }
+        // stages of a stopped chain that will never run
+        stop_agents(self.app, &self.hub.take_dropped());
         let finished = self.hub.take_finished();
         if self.config.settings.feedback {
             for id in &finished {
@@ -975,6 +1158,18 @@ impl Live for LiveChat<'_> {
                 .ask(self.hint_env, &self.session.history, self.hub.roster(None));
         }
         self.hints.poll() || changed
+    }
+    fn agents(&self) -> Vec<u32> {
+        self.hub.ids()
+    }
+    fn select(&mut self, id: Option<u32>) {
+        if self.hub.selected != id {
+            self.hub.selected = id;
+            self.status = None;
+        }
+    }
+    fn agent_summary(&self, id: u32) -> Option<String> {
+        self.hub.summary(id)
     }
     fn suggestion(&self) -> Option<String> {
         if self.config.settings.autonomy == omx_core::config::Autonomy::Autonomous
@@ -1021,10 +1216,18 @@ impl Live for LiveChat<'_> {
                 self.started,
             );
             let mut s = status_bar(self.config, self.session, cost, unpriced);
-            let n = self.hub.running();
-            if n > 0 {
-                let word = if n == 1 { "agent" } else { "agents" };
-                s.insert(1, (format!("{n} {word} working"), Tint::Yellow, 1));
+            let ascii = crate::banner::Colors::detect() == crate::banner::Colors::None;
+            let strip = self.hub.strip(ascii);
+            if !strip.is_empty() {
+                // never dropped: it shrinks to `#6◐ → #7·` instead
+                s.insert(
+                    1,
+                    (
+                        strip.join(&editor::SHORTER.to_string()),
+                        self.hub.strip_tint(),
+                        0,
+                    ),
+                );
             }
             self.status = Some(s);
         }
@@ -1105,6 +1308,15 @@ fn print_tinted(style: &Style, lines: &[(String, Tint)]) {
         };
         println!("{s}");
     }
+}
+
+/// `@6 do this` → (6, "do this").
+fn parse_at(line: &str) -> Option<(u32, String)> {
+    let rest = line.strip_prefix('@')?;
+    let (n, text) = rest.split_once(char::is_whitespace)?;
+    let n = n.parse().ok()?;
+    let text = text.trim();
+    (!text.is_empty()).then(|| (n, text.to_string()))
 }
 
 /// Stop agents and mark their tasks.
@@ -1286,6 +1498,13 @@ pub async fn run(app: &mut App) -> Result<()> {
         let mut pair: Option<(Vec<(String, String)>, String)> = None;
         // `/split [task]`: the task ("" = take it from the conversation)
         let mut split: Option<String> = None;
+        // `/chain <stages> <task>`: the chain (the task is in `line`)
+        let mut chain_req: Option<team::Chain> = None;
+        // `@n …` to an agent that finished: it starts again on this
+        let mut again: Option<(crate::agents::Again, String)> = None;
+        if let Some((n, text)) = parse_at(&line) {
+            line = format!("/tell {n} {text}");
+        }
         let (cmd, arg) = line
             .split_once(char::is_whitespace)
             .map(|(c, a)| (c, a.trim()))
@@ -1344,6 +1563,7 @@ pub async fn run(app: &mut App) -> Result<()> {
                         .into_iter()
                         .collect()
                 };
+                stop_agents(app, &hub.take_dropped());
                 if stopped.is_empty() {
                     println!(
                         "{}",
@@ -1453,6 +1673,73 @@ pub async fn run(app: &mut App) -> Result<()> {
                     );
                 }
                 continue;
+            }
+            "/tell" => {
+                hub.drain();
+                let Some((n, text)) = arg
+                    .split_once(char::is_whitespace)
+                    .and_then(|(n, t)| {
+                        Some((n.trim_start_matches('#').parse::<u32>().ok()?, t.trim()))
+                    })
+                    .filter(|(_, t)| !t.is_empty())
+                else {
+                    println!(
+                        "{}",
+                        style.warn(
+                            "Use /tell <n> <message>, or @<n> <message>. /agents lists them."
+                        )
+                    );
+                    continue;
+                };
+                match hub.send(n, text) {
+                    Sent::Delivered => {
+                        println!(
+                            "{}",
+                            style.dim(&format!(
+                                "· Sent to #{n}: it reads it before its next step."
+                            ))
+                        );
+                        continue;
+                    }
+                    Sent::Refused(why) => {
+                        println!("{}", style.warn(&why));
+                        continue;
+                    }
+                    Sent::Continue(a) => again = Some((a, text.to_string())),
+                }
+            }
+            "/chain" => {
+                if !(editor_on && config.settings.background_agents) {
+                    println!(
+                        "{}",
+                        style.warn("/chain runs background agents: it needs a terminal and settings.background_agents on.")
+                    );
+                    continue;
+                }
+                let (spec, task) = arg
+                    .split_once(char::is_whitespace)
+                    .map(|(c, t)| (c, t.trim()))
+                    .unwrap_or((arg, ""));
+                if task.is_empty() {
+                    println!(
+                        "{}",
+                        style.warn(&format!(
+                            "Use /chain <stages> <task>, e.g. /chain search,answer how is X priced? Stages: {}.",
+                            Stage::WORDS
+                        ))
+                    );
+                    continue;
+                }
+                match team::parse_chain(spec, &config) {
+                    Ok(c) => {
+                        chain_req = Some(c);
+                        line = task.to_string();
+                    }
+                    Err(e) => {
+                        println!("{}", style.warn(&format!("No chain: {e}.")));
+                        continue;
+                    }
+                }
             }
             "/compare" => {
                 hub.drain();
@@ -1780,6 +2067,53 @@ pub async fn run(app: &mut App) -> Result<()> {
             session.tier = None;
         }
         hub.drain();
+        if let Some((a, text)) = again {
+            // a finished agent goes on, under its number
+            let (tier_word, name) = a.role.split_once('·').unwrap_or((a.role.as_str(), ""));
+            let tier = if tier_word == "complex" {
+                Tier::Complex
+            } else {
+                Tier::Simple
+            };
+            let begun = if name.is_empty() {
+                tiers::begin_tier(&ctx, &mut app.store, &session, &text, tier)
+            } else {
+                tiers::begin_named_on(&ctx, &mut app.store, &session, &text, name, &a.model, tier)
+            };
+            match begun {
+                Ok(mut b) => {
+                    b.work = hub.agent_work(a.id);
+                    b.work.push_str(&a.before);
+                    let agent_env = AgentEnv {
+                        provider: provider.clone(),
+                        cooldowns: cooldowns.clone(),
+                        config: config.clone(),
+                        project: project.clone(),
+                        omx_home: home.clone(),
+                        command_env: env.clone(),
+                        mask: mask.clone(),
+                        db: db.clone(),
+                        session_id: session.id.clone(),
+                        retry_delay: RETRY_DELAY,
+                    };
+                    hub.restart(a.id, agent_env, session.clone(), b);
+                    println!(
+                        "{}",
+                        style.dim(&format!(
+                            "· #{} goes on with your message. It reports here.",
+                            a.id
+                        ))
+                    );
+                    session.history.push(Message::user(text));
+                    session.history.push(Message::assistant(format!(
+                        "(Agent #{} took this on in the background, after its earlier task.)",
+                        a.id
+                    )));
+                }
+                Err(e) => println!("{}", style.red(&format!("Error: {e}"))),
+            }
+            continue;
+        }
         let (task, begs, kind, why) = if let Some((profiles, task)) = pair {
             // a pair skips the Conductor: the user picked the models
             let mut begs = Vec::new();
@@ -1815,6 +2149,11 @@ pub async fn run(app: &mut App) -> Result<()> {
                     }
                 }
             };
+            let mut begun = begun;
+            if begun.chat && chain_req.is_some() {
+                // /chain asked for agents: never answered in the chat
+                begun.reassign(&line, Tier::Simple, &config.routing);
+            }
             if begun.chat {
                 // conversation: answered here, knowing what the agents do
                 let mut b = begun;
@@ -1832,8 +2171,8 @@ pub async fn run(app: &mut App) -> Result<()> {
                 continue;
             }
             let task = split.clone().unwrap_or_else(|| line.clone());
-            // the team: asked for with /split, else the Conductor's call
-            // when automatic teams are on
+            // the team: asked for with /split or /chain, else the
+            // Conductor's call when automatic teams are on
             let (team, mut why) = if split.is_some() {
                 (Team::Split, Why::Asked)
             } else if config.settings.auto_team {
@@ -1841,9 +2180,26 @@ pub async fn run(app: &mut App) -> Result<()> {
             } else {
                 (Team::Solo, Why::Conductor)
             };
+            let tier = begun.tier();
+            let read_only = begun.read_only_request && split.is_none() && chain_req.is_none();
+            let plan = match chain_req.take() {
+                Some(c) => {
+                    why = Why::Asked;
+                    Plan::Chain(c, false)
+                }
+                None => team_plan(team, begun.chain.as_deref(), read_only, tier, &config),
+            };
+            if read_only
+                && (team != Team::Solo || tier.is_some_and(|t| !config.team(t.as_str()).is_empty()))
+            {
+                println!(
+                    "{}",
+                    style.dim("· This only reads, so one agent answers (no team).")
+                );
+            }
             let mut begs = vec![begun];
             let mut kind = Kind::Solo;
-            if team == Team::Split {
+            if plan == Plan::Split {
                 let planner = tiers::planner_model(&config.routing, &cooldowns);
                 println!(
                     "{}",
@@ -1898,14 +2254,103 @@ pub async fn run(app: &mut App) -> Result<()> {
                     ),
                 }
             }
+            if let Plan::Chain(chain, configured) = &plan {
+                let tier = tier.unwrap_or(Tier::Simple);
+                let (stages, notes) =
+                    keep_available(chain.stages.clone(), tier, &config, &cooldowns);
+                for n in &notes {
+                    println!("{}", style.warn(n));
+                }
+                if stages.len() >= 2 {
+                    let chain = team::Chain {
+                        name: chain.name.clone(),
+                        stages,
+                    };
+                    let agent_model = |name: &str| {
+                        config
+                            .agents
+                            .get(name)
+                            .map(|p| p.model.clone())
+                            .unwrap_or_default()
+                    };
+                    let routed = begs.pop().expect("the routed request");
+                    let mut routed = Some(routed);
+                    let mut made = Vec::new();
+                    for (i, st) in chain.stages.iter().enumerate() {
+                        let b = if i == 0 {
+                            // the first stage runs on the routed request,
+                            // which carries the Conductor's cost
+                            let mut b = routed.take().expect("taken once");
+                            match &st.model {
+                                StageModel::Routed => {}
+                                StageModel::Tier(t) => b.reassign(&task, *t, &config.routing),
+                                StageModel::Agent(n) => b.assign(n, &agent_model(n), tier),
+                            }
+                            Ok(b)
+                        } else {
+                            match &st.model {
+                                StageModel::Routed => {
+                                    tiers::begin_tier(&ctx, &mut app.store, &session, &task, tier)
+                                }
+                                StageModel::Tier(t) => {
+                                    tiers::begin_tier(&ctx, &mut app.store, &session, &task, *t)
+                                }
+                                StageModel::Agent(n) => tiers::begin_named_on(
+                                    &ctx,
+                                    &mut app.store,
+                                    &session,
+                                    &task,
+                                    n,
+                                    &agent_model(n),
+                                    tier,
+                                ),
+                            }
+                        };
+                        match b {
+                            Ok(mut b) => {
+                                b.read_only = st.tools != StageTools::Own;
+                                b.review = st.tools == StageTools::Review;
+                                made.push(b);
+                            }
+                            Err(e) => {
+                                println!("{}", style.red(&format!("Error: {e}")));
+                                break;
+                            }
+                        }
+                    }
+                    if made.len() == chain.stages.len() {
+                        kind = Kind::Chain(chain);
+                        if *configured {
+                            why = Why::Setting;
+                        }
+                    } else {
+                        // a stage couldn't be made: the first runs alone
+                        for b in made.iter().skip(1) {
+                            let _ = tiers::mark_stopped(&app.store, b.task_id());
+                        }
+                        made.truncate(1);
+                        if let Some(b) = made.first_mut() {
+                            b.read_only = false;
+                            b.review = false;
+                        }
+                    }
+                    begs = made;
+                } else if !notes.is_empty() {
+                    println!("{}", style.dim("· One agent does the task."));
+                }
+            }
             if matches!(kind, Kind::Solo)
-                && team != Team::Split
+                && let Plan::ConfiguredPair(names) = &plan
                 && let Some(tier) = begs[0].tier()
             {
-                let profiles = config
-                    .pair_profiles(config.team(tier.as_str()))
-                    .unwrap_or_default();
-                if let Some((first, rest)) = profiles.split_first() {
+                let profiles = config.pair_profiles(names).unwrap_or_default();
+                let (profiles, notes) = available_profiles(profiles, &cooldowns);
+                for n in &notes {
+                    println!("{}", style.warn(n));
+                }
+                if profiles.len() == 1 {
+                    begs[0].assign(&profiles[0].0, &profiles[0].1, tier);
+                } else if let Some((first, rest)) = profiles.split_first() {
                     begs[0].assign(&first.0, &first.1, tier);
                     for (name, model) in rest {
                         match tiers::begin_named_on(
@@ -1923,7 +2368,19 @@ pub async fn run(app: &mut App) -> Result<()> {
                     }
                     kind = Kind::Pair;
                     why = Why::Setting;
-                } else if team == Team::Pair && tier == Tier::Complex {
+                }
+            }
+            if matches!(kind, Kind::Solo) && plan == Plan::ConductorPair {
+                let reviewer = tiers::model_of(&config.routing, Tier::Simple);
+                if let Some(wait) = resting(&cooldowns, reviewer) {
+                    println!(
+                        "{}",
+                        style.warn(&format!(
+                            "· {} is resting ({wait}), so there is no reviewer: one agent does the task.",
+                            short_model(reviewer)
+                        ))
+                    );
+                } else {
                     match tiers::begin_tier(&ctx, &mut app.store, &session, &task, Tier::Simple) {
                         Ok(mut b) => {
                             b.review = true;
@@ -1978,6 +2435,16 @@ pub async fn run(app: &mut App) -> Result<()> {
                         files = format!("  [{}]", parts[i].files.join(", "));
                     }
                 }
+                Kind::Chain(chain) => {
+                    let st = &chain.stages[i];
+                    b.work.push_str(&team::stage_note(&task, i, chain, &ids));
+                    what = match (i, st.tools) {
+                        (0, StageTools::Own) => st.title.clone(),
+                        (0, _) => format!("{} (read-only)", st.title),
+                        (_, StageTools::Own) => format!("{} · after #{}", st.title, ids[i - 1]),
+                        (_, _) => format!("{} (read-only) · after #{}", st.title, ids[i - 1]),
+                    };
+                }
             }
             let (role, model) = (b.role().to_string(), b.model().to_string());
             let agent_env = AgentEnv {
@@ -1992,7 +2459,22 @@ pub async fn run(app: &mut App) -> Result<()> {
                 session_id: session.id.clone(),
                 retry_delay: RETRY_DELAY,
             };
-            hub.start(agent_env, session.clone(), b);
+            match &kind {
+                Kind::Chain(chain) => {
+                    let st = &chain.stages[i];
+                    hub.start_stage(
+                        agent_env,
+                        session.clone(),
+                        b,
+                        ids[0],
+                        &st.title,
+                        st.tools == StageTools::Review,
+                    );
+                }
+                _ => {
+                    hub.start(agent_env, session.clone(), b);
+                }
+            }
             if teamed {
                 println!(
                     "{}",
@@ -2017,7 +2499,10 @@ pub async fn run(app: &mut App) -> Result<()> {
             });
         }
         if teamed {
-            println!("{}", style.dim(&team_footer(&ids, why)));
+            println!(
+                "{}",
+                style.dim(&team_footer(&ids, why, matches!(kind, Kind::Chain(_))))
+            );
         }
         // the conversation says what happened, so a follow-up has context
         session
@@ -2042,6 +2527,12 @@ pub async fn run(app: &mut App) -> Result<()> {
                 "(The task was split into {} parts, one background agent each: agent {}. Reports will be in my \
                  instructions when they are done.)",
                 started.len(),
+                started.join("; agent ")
+            ),
+            Kind::Chain(c) => format!(
+                "(A chain took this on in the background, {}: agent {}. Each stage starts from the last one's \
+                 report. Reports will be in my instructions when they are done.)",
+                c.label(),
                 started.join("; agent ")
             ),
         }));
@@ -2155,9 +2646,10 @@ model = "openai/gpt-5.5"
         assert!(team_headline(&Kind::Pair, Why::Setting, 2).contains("configured models"));
         assert!(team_headline(&Kind::Solo, Why::Asked, 1).is_empty());
         // only a team the Conductor started says how to turn it off
-        assert!(team_footer(&[6, 7], Why::Conductor).contains("/compare 6 7"));
-        assert!(team_footer(&[6, 7], Why::Conductor).contains("/mode teams off"));
-        assert!(!team_footer(&[6, 7], Why::Asked).contains("/mode teams"));
+        assert!(team_footer(&[6, 7], Why::Conductor, false).contains("/compare 6 7"));
+        assert!(team_footer(&[6, 7], Why::Conductor, false).contains("/mode teams off"));
+        assert!(!team_footer(&[6, 7], Why::Asked, false).contains("/mode teams"));
+        assert!(team_footer(&[6, 7], Why::Asked, true).contains("one after another"));
     }
 
     #[test]
@@ -2167,5 +2659,123 @@ model = "openai/gpt-5.5"
         assert!(writer.contains("#6 (gpt)") && writer.contains("makes the changes"));
         let reviewer = pair_note(1, &agents);
         assert!(reviewer.contains("#5 (claude)") && reviewer.contains("only read"));
+    }
+
+    #[test]
+    fn read_only_request_runs_solo() {
+        let mut c = omx_core::config::Config::parse(CONFIG).unwrap();
+        c.settings.pair = vec!["claude".into(), "gpt".into()];
+        // the configured complex team, unless the request only reads
+        assert!(matches!(
+            team_plan(Team::Solo, None, false, Some(Tier::Complex), &c),
+            Plan::Chain(_, true)
+        ));
+        for team in [Team::Solo, Team::Split, Team::Pair, Team::Chain] {
+            assert_eq!(
+                team_plan(team, Some("search"), true, Some(Tier::Complex), &c),
+                Plan::Solo
+            );
+        }
+    }
+
+    #[test]
+    fn the_team_plan_follows_the_request_and_the_settings() {
+        let mut c = omx_core::config::Config::parse(CONFIG).unwrap();
+        let plan = |team, chain, tier, c: &omx_core::config::Config| {
+            team_plan(team, chain, false, Some(tier), c)
+        };
+        assert_eq!(plan(Team::Solo, None, Tier::Simple, &c), Plan::Solo);
+        assert_eq!(plan(Team::Split, None, Tier::Simple, &c), Plan::Split);
+        assert_eq!(
+            plan(Team::Pair, None, Tier::Complex, &c),
+            Plan::ConductorPair
+        );
+        assert_eq!(plan(Team::Pair, None, Tier::Simple, &c), Plan::Solo);
+        // the Conductor's chain, by name; an unknown name is one agent
+        assert!(matches!(
+            plan(Team::Chain, Some("search"), Tier::Simple, &c),
+            Plan::Chain(ch, false) if ch.label() == "search → answer"
+        ));
+        assert_eq!(
+            plan(Team::Chain, Some("nope"), Tier::Simple, &c),
+            Plan::Solo
+        );
+        // a configured team: a review chain, or all at once with team = "pair"
+        c.settings.pair = vec!["claude".into(), "gpt".into()];
+        let Plan::Chain(ch, true) = plan(Team::Solo, None, Tier::Complex, &c) else {
+            panic!("a chain");
+        };
+        assert_eq!(ch.label(), "code → review");
+        c.settings.team = omx_core::config::TeamRun::Pair;
+        assert_eq!(
+            plan(Team::Solo, None, Tier::Complex, &c),
+            Plan::ConfiguredPair(vec!["claude".into(), "gpt".into()])
+        );
+    }
+
+    #[test]
+    fn cooling_member_is_left_out_of_the_team() {
+        use omx_core::providers::{ErrorKind, ProviderError};
+        let mut c = omx_core::config::Config::parse(CONFIG).unwrap();
+        c.agents.insert(
+            "qwen".into(),
+            omx_core::config::AgentProfile {
+                model: "ollama/qwen3:4b-instruct".into(),
+                ..Default::default()
+            },
+        );
+        let cool = Cooldowns::new();
+        let rest = |model: &str| {
+            cool.mark_unavailable(
+                model,
+                59.0,
+                ProviderError {
+                    kind: ErrorKind::Quota,
+                    summary: "unavailable".into(),
+                    retry_after: None,
+                    status: None,
+                },
+            )
+        };
+        rest("ollama/qwen3:4b-instruct");
+        let chain = team::team_chain(&["claude".into(), "qwen".into()]);
+        // the tier can answer: the reviewer moves to it
+        let (stages, notes) = keep_available(chain.stages.clone(), Tier::Simple, &c, &cool);
+        assert_eq!(stages.len(), 2);
+        assert_eq!(stages[1].model, StageModel::Tier(Tier::Simple));
+        assert!(
+            notes[0].contains("qwen3:4b-instruct is resting (~59s)"),
+            "{notes:?}"
+        );
+        // the tier can't either: the reviewer is left out
+        rest("openai/gpt-5.5-mini");
+        let (stages, notes) = keep_available(chain.stages, Tier::Simple, &c, &cool);
+        assert_eq!(stages.len(), 1);
+        assert!(
+            notes[0]
+                .contains("qwen3:4b-instruct is resting (~59s), so the review stage is skipped"),
+            "{notes:?}"
+        );
+        // a pair leaves the resting agent out
+        let (kept, notes) = available_profiles(
+            vec![
+                ("claude".into(), "anthropic/claude-opus-5-5".into()),
+                ("qwen".into(), "ollama/qwen3:4b-instruct".into()),
+            ],
+            &cool,
+        );
+        assert_eq!(kept.len(), 1);
+        assert!(notes[0].contains("so qwen is left out"), "{notes:?}");
+    }
+
+    #[test]
+    fn at_n_is_a_message_to_an_agent() {
+        assert_eq!(
+            parse_at("@6 also the tests"),
+            Some((6, "also the tests".into()))
+        );
+        assert_eq!(parse_at("@6"), None);
+        assert_eq!(parse_at("@six do it"), None);
+        assert_eq!(parse_at("email me@x.com"), None);
     }
 }

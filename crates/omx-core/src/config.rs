@@ -195,6 +195,45 @@ pub struct Settings {
     /// one reviews). The chat announces it. Off = one agent per task;
     /// `/split` and `/pair` still work.
     pub auto_team: bool,
+    /// How a tier's configured team runs: "chain" (the first agent writes,
+    /// then the others review its change, one after another) or "pair"
+    /// (all at the same time, the others reviewing read-only).
+    pub team: TeamRun,
+}
+
+/// How a configured team runs (`settings.team`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamRun {
+    #[default]
+    Chain,
+    Pair,
+}
+
+/// A chain of agents (`[chains.<name>]`): stages run one after another.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ChainConfig {
+    pub stages: Vec<StageConfig>,
+}
+
+/// One stage of a `[chains.<name>]`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StageConfig {
+    /// A word or two, shown in the status bar ("search", "review").
+    pub title: String,
+    /// "simple", "complex", or "routed" (where the Conductor put the
+    /// request; the default).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub tier: String,
+    /// A named agent (`[agents.<name>]` with a model) instead of a tier.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub agent: String,
+    /// "read_only": it may only read. "review": it reads, and gets the
+    /// changes of the stage before it. Empty: the tier's own tools.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub tools: String,
 }
 
 /// How the agent of a tier works (`[agents.simple]`, `[agents.complex]`),
@@ -252,6 +291,7 @@ impl Default for Settings {
             adaptive_routing: false,
             pair: Vec::new(),
             auto_team: true,
+            team: TeamRun::Chain,
         }
     }
 }
@@ -276,6 +316,9 @@ pub struct Config {
     /// Agent profiles per tier, and named agents for `/pair`.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub agents: BTreeMap<String, AgentProfile>,
+    /// Chains of agents, run one after another (`/chain <name> <task>`).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub chains: BTreeMap<String, ChainConfig>,
 }
 
 /// What a project file may override. Unknown keys are ignored.
@@ -435,6 +478,9 @@ impl Config {
                 )));
             }
         }
+        for (name, chain) in &self.chains {
+            self.check_chain(name, chain)?;
+        }
         for (tier, p) in &self.agents {
             check_agent(tier, p)?;
             if !p.model.is_empty() && !self.models.contains_key(&p.model) {
@@ -523,6 +569,48 @@ impl Config {
             Some(ModelGroup::Backups { models }) => models,
             _ => &[],
         }
+    }
+
+    /// Whether `[chains.<name>]` can run: 2 to 4 stages, each with a title,
+    /// a known tier or named agent, and known tools.
+    fn check_chain(&self, name: &str, chain: &ChainConfig) -> Result<()> {
+        let n = chain.stages.len();
+        if !(2..=4).contains(&n) {
+            return Err(Error::Invalid(format!(
+                "chains.{name}: a chain has 2 to 4 stages, not {n}."
+            )));
+        }
+        for st in &chain.stages {
+            if st.title.trim().is_empty() {
+                return Err(Error::Invalid(format!(
+                    "chains.{name}: every stage needs a title."
+                )));
+            }
+            if !matches!(st.tier.as_str(), "" | "routed" | "simple" | "complex") {
+                return Err(Error::Invalid(format!(
+                    "chains.{name}.{}: tier is simple, complex or routed, not '{}'.",
+                    st.title, st.tier
+                )));
+            }
+            if !st.agent.is_empty()
+                && self
+                    .agents
+                    .get(&st.agent)
+                    .is_none_or(|p| p.model.is_empty())
+            {
+                return Err(Error::Invalid(format!(
+                    "chains.{name}.{}: '{}' isn't a named agent with a model.",
+                    st.title, st.agent
+                )));
+            }
+            if !matches!(st.tools.as_str(), "" | "read_only" | "review") {
+                return Err(Error::Invalid(format!(
+                    "chains.{name}.{}: tools is read_only or review, not '{}'.",
+                    st.title, st.tools
+                )));
+            }
+        }
+        Ok(())
     }
 
     pub fn team(&self, role: &str) -> &[String] {
@@ -1485,5 +1573,69 @@ autonomy = "auto"
             Some("from-file")
         );
         assert_eq!(l.api_key_for("unknown/model"), None);
+    }
+
+    #[test]
+    fn chains_parse_from_config() {
+        let base = r#"
+[routing]
+conductor = "off"
+simple = "x/s"
+complex = "x/c"
+
+[models."x/s"]
+[models."x/c"]
+[models."x/q"]
+
+[agents.qwen]
+model = "x/q"
+"#;
+        let good = format!(
+            "{base}\n[settings]\nteam = \"pair\"\n\n[chains.research]\nstages = [\n  {{ title = \"search\", tier = \"simple\", tools = \"read_only\" }},\n  {{ title = \"answer\", tier = \"complex\" }},\n  {{ title = \"check\", agent = \"qwen\", tools = \"review\" }},\n]\n"
+        );
+        let c = Config::parse(&good).unwrap();
+        c.validate().unwrap();
+        assert_eq!(c.settings.team, TeamRun::Pair);
+        let ch = crate::team::find_chain("research", &c).unwrap();
+        assert_eq!(ch.label(), "search → answer → check");
+        assert_eq!(ch.stages[0].tools, crate::team::StageTools::ReadOnly);
+        assert_eq!(
+            ch.stages[1].model,
+            crate::team::StageModel::Tier(crate::router::Tier::Complex)
+        );
+        assert_eq!(
+            ch.stages[2].model,
+            crate::team::StageModel::Agent("qwen".into())
+        );
+        // a config chain is found before a built-in one of the same name
+        assert_eq!(Config::default().settings.team, TeamRun::Chain);
+        for (bad, says) in [
+            (
+                "[chains.x]\nstages = [{ title = \"a\" }]\n",
+                "2 to 4 stages",
+            ),
+            (
+                "[chains.x]\nstages = [{ title = \"a\" }, { title = \"b\", tier = \"huge\" }]\n",
+                "tier is simple",
+            ),
+            (
+                "[chains.x]\nstages = [{ title = \"a\" }, { title = \"b\", agent = \"nobody\" }]\n",
+                "isn't a named agent",
+            ),
+            (
+                "[chains.x]\nstages = [{ title = \"a\" }, { title = \"b\", tools = \"all\" }]\n",
+                "read_only or review",
+            ),
+            (
+                "[chains.x]\nstages = [{ title = \"\" }, { title = \"b\" }]\n",
+                "needs a title",
+            ),
+        ] {
+            let e = match Config::parse(&format!("{base}\n{bad}")) {
+                Err(e) => e,
+                Ok(c) => c.validate().unwrap_err().to_string(),
+            };
+            assert!(e.contains(says), "{e}");
+        }
     }
 }

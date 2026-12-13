@@ -7,8 +7,9 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use omx_core::background::{
-    self, AgentEnv, AgentId, AgentMsg, AgentTx, OwnedAsk, Question, Reply, Report,
+    self, AgentEnv, AgentId, AgentMsg, AgentTx, InboxTx, OwnedAsk, Question, Reply, Report,
 };
+use omx_core::team;
 use omx_core::tiers::{Begun, Session};
 use omx_core::tools::{Answer, Event, LimitChoice};
 use tokio::sync::{mpsc, oneshot};
@@ -28,6 +29,8 @@ const SPINNER: [&str; 4] = ["◐", "◓", "◑", "◒"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
+    /// A stage of a chain, waiting for the stage before it.
+    Queued,
     Running,
     Waiting,
     Done,
@@ -37,10 +40,11 @@ pub enum Status {
 
 impl Status {
     fn active(self) -> bool {
-        matches!(self, Status::Running | Status::Waiting)
+        matches!(self, Status::Running | Status::Waiting | Status::Queued)
     }
     fn word(self) -> &'static str {
         match self {
+            Status::Queued => "queued",
             Status::Running => "running",
             Status::Waiting => "waiting for you",
             Status::Done => "done",
@@ -76,6 +80,16 @@ pub struct Agent {
     running: Option<String>,
     /// The user answered "a": its ordinary approvals go ahead.
     auto: bool,
+    /// Its stage in a chain ("search", "review"); "" for an agent alone.
+    pub stage: String,
+    /// The chain it belongs to: the number of the chain's first stage.
+    pub chain: Option<AgentId>,
+    /// The way to send it a message (`@n …`) while it runs.
+    inbox: Option<InboxTx>,
+    /// Messages sent and not read yet.
+    unread: u32,
+    /// The changes it made (labels and diffs), for a review after it.
+    changes: String,
 }
 
 impl Agent {
@@ -93,6 +107,38 @@ impl Agent {
         self.log.push(t.clone());
         t
     }
+}
+
+/// A stage of a chain that waits for the one before it.
+struct Queued {
+    id: AgentId,
+    env: AgentEnv,
+    session: Session,
+    begun: Begun,
+    /// It reviews: it gets the changes of the stage before it.
+    review: bool,
+}
+
+/// What became of a message to an agent (`@n …`).
+#[derive(Debug, PartialEq)]
+pub enum Sent {
+    /// It reads it before its next model call.
+    Delivered,
+    /// It had finished: start it again on this, with what it did before.
+    Continue(Again),
+    /// It can't take it; the text says why.
+    Refused(String),
+}
+
+/// What a finished agent needs to start again (see [`Hub::restart`]).
+#[derive(Debug, PartialEq)]
+pub struct Again {
+    pub id: AgentId,
+    /// Its tier, or "complex·claude" for a named agent.
+    pub role: String,
+    pub model: String,
+    /// What the new task is told: its earlier task and report.
+    pub before: String,
 }
 
 struct Pending {
@@ -116,6 +162,12 @@ pub struct Hub {
     finished: Vec<AgentId>,
     pub ordinary_approvals: u8,
     pub suggested_auto: bool,
+    /// Stages of chains that haven't started.
+    queued: Vec<Queued>,
+    /// Tasks of stages that will never run (their chain stopped), to mark.
+    dropped: Vec<String>,
+    /// The agent picked in the status bar's strip.
+    pub selected: Option<AgentId>,
 }
 
 /// Lines of an agent's thinking-out-loud (its plan) shown as it works.
@@ -172,6 +224,9 @@ impl Hub {
             finished: Vec::new(),
             ordinary_approvals: 0,
             suggested_auto: false,
+            queued: Vec::new(),
+            dropped: Vec::new(),
+            selected: None,
         }
     }
 
@@ -189,9 +244,306 @@ impl Hub {
     pub fn start(&mut self, env: AgentEnv, session: Session, begun: Begun) -> AgentId {
         let id = self.next_id();
         let mut agent = self.add(id, &begun);
-        agent.handle = Some(background::spawn(env, id, session, begun, self.tx.clone()));
+        self.launch(&mut agent, env, session, begun);
         self.agents.push(agent);
         id
+    }
+
+    fn launch(&self, agent: &mut Agent, env: AgentEnv, session: Session, begun: Begun) {
+        let (inbox, rx) = mpsc::unbounded_channel();
+        agent.inbox = Some(inbox);
+        agent.handle = Some(background::spawn(
+            env,
+            agent.id,
+            session,
+            begun,
+            self.tx.clone(),
+            rx,
+        ));
+    }
+
+    /// Add stage `stage` of the chain that starts at agent `chain` (its
+    /// first stage runs now, the others wait for the stage before them);
+    /// returns its number. `review`: it gets the changes of the stage
+    /// before it.
+    pub fn start_stage(
+        &mut self,
+        env: AgentEnv,
+        session: Session,
+        begun: Begun,
+        chain: AgentId,
+        stage: &str,
+        review: bool,
+    ) -> AgentId {
+        let id = self.next_id();
+        let mut agent = self.add(id, &begun);
+        agent.stage = stage.to_string();
+        agent.chain = Some(chain);
+        if id == chain {
+            self.launch(&mut agent, env, session, begun);
+        } else {
+            agent.status = Status::Queued;
+            self.queued.push(Queued {
+                id,
+                env,
+                session,
+                begun,
+                review,
+            });
+        }
+        self.agents.push(agent);
+        id
+    }
+
+    /// Start the finished agent `again.id` on a new task, keeping its
+    /// number (`@n …` after it reported).
+    pub fn restart(&mut self, id: AgentId, env: AgentEnv, session: Session, begun: Begun) {
+        let Some(i) = self.agents.iter().position(|a| a.id == id) else {
+            return;
+        };
+        let placeholder = self.add(id, &begun);
+        let mut a = std::mem::replace(&mut self.agents[i], placeholder);
+        a.log.push(format!("· new task: {}", begun.message()));
+        a.task = begun.message().to_string();
+        a.task_id = begun.task_id().to_string();
+        a.status = Status::Running;
+        a.started = Instant::now();
+        a.ended = None;
+        a.report = None;
+        a.doing.clear();
+        a.steps = 0;
+        a.cost = 0.0;
+        a.unpriced = false;
+        a.unread = 0;
+        a.model = begun.model().to_string();
+        self.launch(&mut a, env, session, begun);
+        self.agents[i] = a;
+    }
+
+    /// Send `text` to agent `id`.
+    pub fn send(&mut self, id: AgentId, text: &str) -> Sent {
+        let Some(a) = self.agents.iter_mut().find(|a| a.id == id) else {
+            return Sent::Refused(format!("There is no agent #{id}; /agents lists them."));
+        };
+        match a.status {
+            Status::Running | Status::Waiting => {
+                let ok = a
+                    .inbox
+                    .as_ref()
+                    .is_some_and(|tx| tx.send(text.into()).is_ok());
+                if !ok {
+                    return Sent::Refused(format!("#{id} can't take messages now."));
+                }
+                a.unread += 1;
+                a.log.push(format!("· you: {text}"));
+                Sent::Delivered
+            }
+            Status::Queued => {
+                if let Some(q) = self.queued.iter_mut().find(|q| q.id == id) {
+                    q.begun
+                        .work
+                        .push_str(&format!("The user added, before you started: \"{text}\"\n"));
+                }
+                a.log.push(format!("· you: {text}"));
+                Sent::Delivered
+            }
+            Status::Done => {
+                let report = a.report.as_ref().map(|r| r.text.as_str()).unwrap_or("");
+                Sent::Continue(Again {
+                    id,
+                    role: a.tier.clone(),
+                    model: a.model.clone(),
+                    before: format!(
+                        "You are background agent #{id}, given a new task by the user. Before, you worked on: \
+                         \"{}\". Your report then:\n{}\n",
+                        short(&a.task, 300),
+                        short(report, REPORT_CHARS)
+                    ),
+                })
+            }
+            Status::Failed => Sent::Refused(format!(
+                "#{id} failed, so it can't go on. Send your words as a new request instead."
+            )),
+            Status::Stopped => Sent::Refused(format!(
+                "#{id} was stopped. Send your words as a new request instead."
+            )),
+        }
+    }
+
+    /// Tasks of stages that will never run, to mark as stopped.
+    pub fn take_dropped(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.dropped)
+    }
+
+    /// The agents for the status bar, in start order: the full strip, a
+    /// shorter one and the shortest (`#6◐ #7·`), so it shrinks before it
+    /// goes. Empty when there are no agents. `ascii`: no symbols (colors
+    /// are off).
+    pub fn strip(&self, ascii: bool) -> Vec<String> {
+        if self.agents.is_empty() {
+            return Vec::new();
+        }
+        let start = self.agents.len().saturating_sub(STRIP_AGENTS);
+        // keep the selected agent in view
+        let start = match self
+            .selected
+            .and_then(|id| self.agents.iter().position(|a| a.id == id))
+        {
+            Some(i) if i < start => i,
+            _ => start,
+        };
+        let shown = &self.agents[start..(start + STRIP_AGENTS).min(self.agents.len())];
+        (0..3)
+            .map(|level| {
+                let mut s = String::new();
+                if start > 0 {
+                    s.push_str(&format!("+{start} earlier "));
+                }
+                for (k, a) in shown.iter().enumerate() {
+                    if k > 0 {
+                        let same_chain = a.chain.is_some() && a.chain == shown[k - 1].chain;
+                        s.push_str(match (same_chain, ascii, level) {
+                            (true, true, _) => " -> ",
+                            (true, false, _) => " → ",
+                            (false, _, 2) => " ",
+                            (false, true, _) => " | ",
+                            (false, false, _) => " · ",
+                        });
+                    }
+                    let chip = chip(a, level, ascii);
+                    if self.selected == Some(a.id) {
+                        s.push_str(&format!("[{chip}]"));
+                    } else {
+                        s.push_str(&chip);
+                    }
+                }
+                s
+            })
+            .collect()
+    }
+
+    /// A tint for the strip: yellow when an agent waits for the user.
+    pub fn strip_tint(&self) -> Tint {
+        if self.agents.iter().any(|a| a.status == Status::Waiting) {
+            Tint::Yellow
+        } else if self.running() > 0 {
+            Tint::Plain
+        } else {
+            Tint::Dim
+        }
+    }
+
+    /// One line about agent `id`, for the strip's key hint.
+    pub fn summary(&self, id: AgentId) -> Option<String> {
+        let a = self.agents.iter().find(|a| a.id == id)?;
+        let who = if a.stage.is_empty() {
+            a.tier.clone()
+        } else {
+            format!("{} {}", a.stage, a.tier)
+        };
+        Some(format!(
+            "#{} {who} · {} · {}",
+            a.id,
+            a.status.word(),
+            short(&a.task, 40)
+        ))
+    }
+
+    /// The numbers of all agents, in order (for the strip's keys).
+    pub fn ids(&self) -> Vec<AgentId> {
+        self.agents.iter().map(|a| a.id).collect()
+    }
+
+    /// The chain of agent `id` stopped (`why`): its stages that haven't
+    /// started never will.
+    fn end_chain(&mut self, id: AgentId, why: &str) {
+        let Some(chain) = self
+            .agents
+            .iter()
+            .find(|a| a.id == id)
+            .and_then(|a| a.chain)
+        else {
+            return;
+        };
+        let later: Vec<AgentId> = self
+            .queued
+            .iter()
+            .filter(|q| {
+                self.agents
+                    .iter()
+                    .any(|a| a.id == q.id && a.chain == Some(chain))
+            })
+            .map(|q| q.id)
+            .collect();
+        if later.is_empty() {
+            return;
+        }
+        self.queued.retain(|q| !later.contains(&q.id));
+        for a in self.agents.iter_mut().filter(|a| later.contains(&a.id)) {
+            a.status = Status::Stopped;
+            a.ended = Some(Duration::ZERO);
+            a.log
+                .push(format!("· not started: the chain stopped at #{id}"));
+            self.dropped.push(a.task_id.clone());
+        }
+        let stage = self
+            .agents
+            .iter()
+            .find(|a| a.id == id)
+            .map(|a| a.stage.clone())
+            .unwrap_or_default();
+        self.out.push((
+            format!("· Chain stopped at #{id} {stage}: {why}"),
+            Tint::Yellow,
+        ));
+    }
+
+    /// Agent `id`, a stage of a chain, reported well: start the next stage
+    /// with its report.
+    fn next_stage(&mut self, id: AgentId) {
+        let Some(a) = self.agents.iter().find(|a| a.id == id) else {
+            return;
+        };
+        let Some(chain) = a.chain else { return };
+        let report = a
+            .report
+            .as_ref()
+            .map(|r| r.text.clone())
+            .unwrap_or_default();
+        let (stage, changes) = (a.stage.clone(), a.changes.clone());
+        let Some(pos) = self
+            .queued
+            .iter()
+            .filter(|q| {
+                self.agents
+                    .iter()
+                    .any(|b| b.id == q.id && b.chain == Some(chain))
+            })
+            .map(|q| q.id)
+            .min()
+            .and_then(|next| self.queued.iter().position(|q| q.id == next))
+        else {
+            return;
+        };
+        let mut q = self.queued.remove(pos);
+        let changes = if q.review { changes.as_str() } else { "" };
+        q.begun
+            .work
+            .push_str(&team::handoff_note(id, &stage, &report, changes));
+        q.begun.restart_clock();
+        let Some(i) = self.agents.iter().position(|b| b.id == q.id) else {
+            return;
+        };
+        let placeholder = self.add(q.id, &q.begun);
+        let mut next = std::mem::replace(&mut self.agents[i], placeholder);
+        next.status = Status::Running;
+        next.started = Instant::now();
+        self.launch(&mut next, q.env, q.session, q.begun);
+        self.out.push((
+            format!("· #{} {} starts from #{id}'s report.", next.id, next.stage),
+            Tint::Dim,
+        ));
+        self.agents[i] = next;
     }
 
     fn add(&self, id: AgentId, begun: &Begun) -> Agent {
@@ -215,6 +567,11 @@ impl Hub {
             handle: None,
             running: None,
             auto: false,
+            stage: String::new(),
+            chain: None,
+            inbox: None,
+            unread: 0,
+            changes: String::new(),
         }
     }
 
@@ -320,6 +677,7 @@ impl Hub {
                     }
                     Event::FileChanged { label, diff } => {
                         a.flush_text();
+                        a.changes.push_str(&format!("{label}\n{diff}\n"));
                         a.doing = label.clone();
                         shown.push((format!("#{id} {label}"), Tint::Green));
                         a.log.push(label);
@@ -345,6 +703,10 @@ impl Hub {
                     }
                     Event::Done => {
                         a.flush_text();
+                    }
+                    Event::MessageRead(_) => {
+                        a.unread = a.unread.saturating_sub(1);
+                        a.log.push("· read your message".into());
                     }
                 }
                 self.out.extend(shown);
@@ -385,12 +747,34 @@ impl Hub {
                     a.tier = report.tier.clone();
                     a.model = report.model.clone();
                 }
+                let ok = report.outcome == "ok";
+                let why = match &report.error {
+                    Some(e) => e.clone(),
+                    None => outcome_word(&report.outcome).to_string(),
+                };
+                let pretend = team::claims_handoff(&report.text);
                 a.report = Some(report);
                 a.handle = None;
+                a.inbox = None;
+                a.unread = 0;
                 let lines = report_lines(a);
                 self.out.extend(lines);
+                if pretend {
+                    self.out.push((
+                        format!(
+                            "#{id} says it started an agent, but none was started: only omx starts agents \
+                             (/chain, /split, /pair)."
+                        ),
+                        Tint::Yellow,
+                    ));
+                }
                 self.questions.retain(|q| q.id != id);
                 self.finished.push(id);
+                if ok {
+                    self.next_stage(id);
+                } else {
+                    self.end_chain(id, &why);
+                }
             }
         }
     }
@@ -410,7 +794,19 @@ impl Hub {
         let active: Vec<&Agent> = self.agents.iter().filter(|a| a.status.active()).collect();
         let mut rows = Vec::new();
         for a in active.iter().take(PANEL_ROWS) {
-            let mut row = format!("#{} {} · {}", a.id, a.tier, short(&a.task, 40));
+            if a.status == Status::Queued {
+                rows.push((
+                    format!("  #{} {} · queued · {}", a.id, a.stage, short(&a.task, 40)),
+                    Tint::Dim,
+                ));
+                continue;
+            }
+            let who = if a.stage.is_empty() {
+                a.tier.clone()
+            } else {
+                format!("{} {}", a.stage, a.tier)
+            };
+            let mut row = format!("#{} {} · {}", a.id, who, short(&a.task, 40));
             if a.status == Status::Waiting {
                 rows.push((
                     format!(
@@ -661,18 +1057,26 @@ impl Hub {
         if !a.status.active() {
             return None;
         }
+        let queued = a.status == Status::Queued;
         if let Some(h) = a.handle.take() {
             h.abort();
         }
         a.flush_text();
         a.status = Status::Stopped;
-        a.ended = Some(a.started.elapsed());
+        a.inbox = None;
+        a.ended = Some(if queued {
+            Duration::ZERO
+        } else {
+            a.started.elapsed()
+        });
         let task = a.task_id.clone();
         self.questions.retain(|q| q.id != id);
+        self.queued.retain(|q| q.id != id);
+        self.end_chain(id, "you stopped it");
         Some(task)
     }
 
-    /// Stop every agent at work; returns their task ids.
+    /// Stop every agent at work (queued stages too); returns their task ids.
     pub fn stop_all(&mut self) -> Vec<String> {
         let ids: Vec<AgentId> = self
             .agents
@@ -680,7 +1084,10 @@ impl Hub {
             .filter(|a| a.status.active())
             .map(|a| a.id)
             .collect();
-        ids.into_iter().filter_map(|id| self.stop(id)).collect()
+        let mut tasks: Vec<String> = ids.into_iter().filter_map(|id| self.stop(id)).collect();
+        // stages a stop above ended before their turn
+        tasks.append(&mut self.dropped);
+        tasks
     }
 
     /// One line per agent, for /agents.
@@ -713,6 +1120,7 @@ impl Hub {
                     ));
                 }
                 let tint = match a.status {
+                    Status::Queued => Tint::Dim,
                     Status::Running => tier_tint(&a.tier),
                     Status::Waiting => Tint::Yellow,
                     Status::Done => Tint::Plain,
@@ -847,10 +1255,66 @@ impl Hub {
         let mut s = format!(
             "You are background agent #{id}: you work while the user goes on chatting, and they see your last \
              message as your report, so make it complete and short. Other agents may be working in this \
-             project at the same time: don't change files another agent is working on.\n"
+             project at the same time: don't change files another agent is working on. You can't start other \
+             agents or leave work running in the background: do the work yourself, or say in your report what \
+             is left. The user may send you messages while you work; they reach you between steps.\n"
         );
         s.push_str(&self.roster(Some(id)));
         s
+    }
+}
+
+/// Agents shown in the strip; earlier ones are counted.
+const STRIP_AGENTS: usize = 6;
+
+/// An agent in the strip: `#6 search ◐ 3 calls` (level 0), `#6 search ◐`
+/// (1), `#6◐` (2).
+fn chip(a: &Agent, level: usize, ascii: bool) -> String {
+    let mark = match (a.status, ascii) {
+        (Status::Queued, false) => "·",
+        (Status::Running, false) => "◐",
+        (Status::Waiting, _) => "?",
+        (Status::Done, false) => "✓",
+        (Status::Failed, false) => "✗",
+        (Status::Stopped, false) => "■",
+        (Status::Queued, true) => ".",
+        (Status::Running, true) => "*",
+        (Status::Done, true) => "v",
+        (Status::Failed, true) => "x",
+        (Status::Stopped, true) => "-",
+    };
+    if level == 2 {
+        return format!("#{}{mark}", a.id);
+    }
+    let name = if a.stage.is_empty() {
+        // "complex·claude": the agent's name says more than the tier
+        a.tier.rsplit('·').next().unwrap_or(&a.tier).to_string()
+    } else {
+        a.stage.clone()
+    };
+    let mut s = format!("#{} {name} {mark}", a.id);
+    if level == 0 {
+        match a.status {
+            Status::Running => s.push_str(&format!(" {} calls", a.steps)),
+            Status::Waiting => s.push_str(" waiting"),
+            Status::Queued => s.push_str(" queued"),
+            _ => {}
+        }
+    }
+    if a.unread > 0 {
+        s.push_str(&format!(" {}{}", if ascii { "msg" } else { "✉" }, a.unread));
+    }
+    s
+}
+
+/// How a report's outcome reads.
+fn outcome_word(outcome: &str) -> &'static str {
+    match outcome {
+        "ok" => "done",
+        "step_limit" => "stopped at the step limit",
+        "stuck" => "stuck",
+        "provider_error" => "the model failed",
+        _ => "failed",
     }
 }
 
@@ -880,13 +1344,7 @@ fn report_lines(a: &Agent) -> Vec<(String, Tint)> {
     let Some(r) = &a.report else {
         return Vec::new();
     };
-    let word = match r.outcome.as_str() {
-        "ok" => "done",
-        "step_limit" => "stopped at the step limit",
-        "stuck" => "stuck",
-        "provider_error" => "the model failed",
-        _ => "failed",
-    };
+    let word = outcome_word(&r.outcome);
     let head = format!(
         "╭─ #{} {} · {} · {} steps · ${:.4}{} · {}",
         a.id,
@@ -959,9 +1417,411 @@ mod tests {
                 handle: None,
                 running: None,
                 auto: false,
+                stage: String::new(),
+                chain: None,
+                inbox: None,
+                unread: 0,
+                changes: String::new(),
             });
         }
         h
+    }
+
+    // A chat's world for agents that really run, on the mock provider.
+    use omx_core::agent::Ctx;
+    use omx_core::config::{Config, Routing};
+    use omx_core::llm::mock::MockProvider;
+    use omx_core::store::Store;
+    use omx_core::tools::{ToolEnv, bash};
+    use std::sync::Arc;
+
+    const SIMPLE: &str = "anthropic/claude-haiku-4-5";
+
+    struct Rig {
+        _dir: tempfile::TempDir,
+        env: AgentEnv,
+        provider: Arc<MockProvider>,
+        store: Store,
+    }
+
+    fn rig(edit: impl FnOnce(&mut Config)) -> Rig {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut config = Config {
+            routing: Routing {
+                conductor: "off".into(),
+                simple: SIMPLE.into(),
+                complex: String::new(),
+            },
+            ..Default::default()
+        };
+        edit(&mut config);
+        let provider = Arc::new(MockProvider::new());
+        let env = AgentEnv {
+            provider: provider.clone(),
+            cooldowns: omx_core::providers::Cooldowns::new(),
+            command_env: bash::command_env(&config.settings, &[], std::env::vars()),
+            config,
+            project: omx_core::project::Project::at(root.canonicalize().unwrap(), false),
+            omx_home: dir.path().join(".omx"),
+            mask: omx_core::security::SecretMask::default(),
+            db: dir.path().join(".omx/omx.db"),
+            session_id: "s1".into(),
+            retry_delay: Duration::from_millis(1),
+        };
+        let store = Store::open(&env.db).unwrap();
+        Rig {
+            _dir: dir,
+            env,
+            provider,
+            store,
+        }
+    }
+
+    impl Rig {
+        fn begin(&mut self, task: &str) -> Begun {
+            let env = &self.env;
+            let ctx = Ctx {
+                provider: env.provider.as_ref(),
+                cooldowns: &env.cooldowns,
+                config: &env.config,
+                tools: ToolEnv {
+                    project: &env.project,
+                    omx_home: &env.omx_home,
+                    autonomy: env.config.settings.autonomy,
+                    auto_read: env.config.settings.auto_read,
+                    read_only: false,
+                    command_env: &env.command_env,
+                    command_timeout: 10,
+                    mask: &env.mask,
+                    session_id: &env.session_id,
+                },
+                project_key: &env.project.key,
+                task_id: None,
+                retry_delay: env.retry_delay,
+            };
+            omx_core::tiers::begin_tier(
+                &ctx,
+                &mut self.store,
+                &Session::new("s1"),
+                task,
+                omx_core::router::Tier::Simple,
+            )
+            .unwrap()
+        }
+
+        /// A chain of `stages` (title, reviews?) on `task`, started in `h`.
+        fn chain(&mut self, h: &mut Hub, task: &str, stages: &[(&str, bool)]) {
+            let first = h.next_id();
+            for (title, review) in stages {
+                let mut b = self.begin(task);
+                b.read_only = *title != "code" && *title != "answer";
+                b.review = *review;
+                h.start_stage(
+                    self.env.clone(),
+                    Session::new("s1"),
+                    b,
+                    first,
+                    title,
+                    *review,
+                );
+            }
+        }
+    }
+
+    /// Take in what the agents send until `done` holds (or fail after 10s).
+    async fn wait(h: &mut Hub, done: impl Fn(&Hub) -> bool) {
+        for _ in 0..2000 {
+            h.drain();
+            if done(h) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("timed out: {:?}", h.list());
+    }
+
+    fn status_of(h: &Hub, id: AgentId) -> Status {
+        h.agents.iter().find(|a| a.id == id).unwrap().status
+    }
+
+    fn texts(lines: &[(String, Tint)]) -> String {
+        lines
+            .iter()
+            .map(|(l, _)| l.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[tokio::test]
+    async fn chain_starts_the_next_stage_on_a_report() {
+        let mut r = rig(|_| {});
+        r.provider
+            .text(SIMPLE, "Found it: prices are in src/pricing.rs.");
+        r.provider.text(SIMPLE, "Opus is priced in src/pricing.rs.");
+        let mut h = Hub::new();
+        r.chain(
+            &mut h,
+            "how is Opus priced?",
+            &[("search", false), ("answer", false)],
+        );
+        // the second stage waits for the first
+        assert_eq!(status_of(&h, 2), Status::Queued);
+        assert_eq!(
+            h.strip(false)[0],
+            "#1 search ◐ 0 calls → #2 answer · queued"
+        );
+        wait(&mut h, |h| status_of(h, 2) == Status::Done).await;
+        let calls = r.provider.calls();
+        assert_eq!(calls.len(), 2);
+        // the search only read: the shell is its only tool
+        assert!(calls[0].tools.iter().all(|t| t.name == "execute_bash"));
+        // the answer starts from the search's report
+        let sys = &calls[1].messages[0].content;
+        assert!(sys.contains("The report of #1 (search)"), "{sys}");
+        assert!(sys.contains("prices are in src/pricing.rs"), "{sys}");
+        assert!(!calls[0].messages[0].content.contains("The report of"));
+        let out = texts(&h.take_output());
+        assert!(
+            out.contains("· #2 answer starts from #1's report."),
+            "{out}"
+        );
+        assert_eq!(h.strip(false)[0], "#1 search ✓ → #2 answer ✓");
+    }
+
+    #[tokio::test]
+    async fn review_stage_gets_the_diff() {
+        let mut r = rig(|c| c.settings.autonomy = omx_core::config::Autonomy::Autonomous);
+        r.provider.tool_call(
+            SIMPLE,
+            "c1",
+            "write_file",
+            serde_json::json!({"path": "a.rs", "content": "fn a() {}\n"}),
+        );
+        r.provider.text(SIMPLE, "Wrote a.rs.");
+        r.provider.text(SIMPLE, "Looks fine.");
+        let mut h = Hub::new();
+        r.chain(&mut h, "add fn a", &[("code", false), ("review", true)]);
+        wait(&mut h, |h| status_of(h, 2) == Status::Done).await;
+        let calls = r.provider.calls();
+        let sys = &calls.last().unwrap().messages[0].content;
+        assert!(sys.contains("The changes #1 made"), "{sys}");
+        assert!(sys.contains("create a.rs"), "{sys}");
+    }
+
+    #[tokio::test]
+    async fn failed_stage_stops_the_chain() {
+        let mut r = rig(|_| {});
+        r.provider.error(
+            SIMPLE,
+            omx_core::llm::LlmError::new("bad request").with_status(400),
+        );
+        let mut h = Hub::new();
+        r.chain(
+            &mut h,
+            "how is Opus priced?",
+            &[("search", false), ("answer", false)],
+        );
+        let queued = h.agents[1].task_id.clone();
+        wait(&mut h, |h| status_of(h, 1) != Status::Running).await;
+        assert_eq!(status_of(&h, 2), Status::Stopped);
+        assert_eq!(h.take_dropped(), vec![queued]);
+        let out = texts(&h.take_output());
+        assert!(out.contains("Chain stopped at #1 search"), "{out}");
+        // only the first stage called a model
+        assert_eq!(r.provider.calls().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn stopping_a_stage_stops_the_stages_after_it() {
+        let mut r = rig(|_| {});
+        let mut h = Hub::new();
+        r.chain(&mut h, "t", &[("search", false), ("answer", false)]);
+        let queued = h.agents[1].task_id.clone();
+        assert!(h.stop(1).is_some());
+        assert_eq!(status_of(&h, 2), Status::Stopped);
+        assert_eq!(h.take_dropped(), vec![queued]);
+        assert!(texts(&h.take_output()).contains("Chain stopped at #1 search: you stopped it"));
+    }
+
+    #[tokio::test]
+    async fn stopping_all_marks_every_stage() {
+        let mut r = rig(|_| {});
+        let mut h = Hub::new();
+        r.chain(
+            &mut h,
+            "t",
+            &[("search", false), ("answer", false), ("review", true)],
+        );
+        let tasks: Vec<String> = h.agents.iter().map(|a| a.task_id.clone()).collect();
+        let mut stopped = h.stop_all();
+        stopped.sort();
+        let mut want = tasks.clone();
+        want.sort();
+        assert_eq!(stopped, want);
+        assert!(h.take_dropped().is_empty());
+        assert!(h.agents.iter().all(|a| a.status == Status::Stopped));
+    }
+
+    #[tokio::test]
+    async fn message_continues_a_finished_agent() {
+        let mut r = rig(|_| {});
+        r.provider.text(SIMPLE, "Fixed the bug.");
+        r.provider.text(SIMPLE, "Tests pass.");
+        let mut h = Hub::new();
+        let b = r.begin("fix the bug");
+        h.start(r.env.clone(), Session::new("s1"), b);
+        wait(&mut h, |h| status_of(h, 1) == Status::Done).await;
+        let Sent::Continue(again) = h.send(1, "now run the tests") else {
+            panic!("a finished agent goes on");
+        };
+        assert_eq!((again.id, again.role.as_str()), (1, "simple"));
+        assert!(again.before.contains("fix the bug") && again.before.contains("Fixed the bug."));
+        let mut b = r.begin("now run the tests");
+        b.work.push_str(&again.before);
+        h.restart(1, r.env.clone(), Session::new("s1"), b);
+        assert_eq!(h.ids(), vec![1]);
+        wait(&mut h, |h| status_of(h, 1) == Status::Done).await;
+        let a = &h.agents[0];
+        assert_eq!(a.task, "now run the tests");
+        assert!(a.log.iter().any(|l| l == "· new task: now run the tests"));
+        assert_eq!(a.report.as_ref().unwrap().text, "Tests pass.");
+        let sys = &r.provider.calls()[1].messages[0].content;
+        assert!(sys.contains("Fixed the bug."), "{sys}");
+    }
+
+    #[test]
+    fn message_to_a_failed_agent_is_refused() {
+        let mut h = hub_with(3);
+        h.agents[0].status = Status::Failed;
+        h.agents[1].status = Status::Stopped;
+        let Sent::Refused(why) = h.send(1, "try again") else {
+            panic!("refused");
+        };
+        assert!(
+            why.contains("#1 failed") && why.contains("new request"),
+            "{why}"
+        );
+        assert!(matches!(h.send(2, "x"), Sent::Refused(w) if w.contains("stopped")));
+        assert!(matches!(h.send(9, "x"), Sent::Refused(w) if w.contains("no agent #9")));
+        // running, but nothing to send it on
+        assert!(matches!(h.send(3, "x"), Sent::Refused(_)));
+    }
+
+    #[test]
+    fn a_message_shows_on_the_chip_until_it_is_read() {
+        let mut h = hub_with(1);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        h.agents[0].inbox = Some(tx);
+        assert_eq!(h.send(1, "also the tests"), Sent::Delivered);
+        assert!(h.strip(false)[0].ends_with("✉1"), "{:?}", h.strip(false));
+        send(
+            &mut h,
+            AgentMsg::Event(1, Event::MessageRead("also the tests".into())),
+        );
+        assert!(!h.strip(false)[0].contains('✉'));
+    }
+
+    #[test]
+    fn strip_shows_a_chain_in_order() {
+        let mut h = hub_with(3);
+        for a in h.agents.iter_mut().take(2) {
+            a.chain = Some(1);
+        }
+        h.agents[0].stage = "search".into();
+        h.agents[0].steps = 3;
+        h.agents[1].stage = "answer".into();
+        h.agents[1].status = Status::Queued;
+        h.agents[2].status = Status::Waiting;
+        let strip = h.strip(false);
+        assert_eq!(
+            strip,
+            vec![
+                "#1 search ◐ 3 calls → #2 answer · queued · #3 simple ? waiting",
+                "#1 search ◐ → #2 answer · · #3 simple ?",
+                "#1◐ → #2· #3?",
+            ]
+        );
+        assert_eq!(h.strip_tint(), Tint::Yellow);
+        h.selected = Some(2);
+        assert!(h.strip(false)[0].contains("[#2 answer · queued]"));
+        assert!(Hub::new().strip(false).is_empty());
+    }
+
+    #[test]
+    fn strip_is_ascii_without_colors() {
+        let mut h = hub_with(6);
+        h.agents[0].chain = Some(1);
+        h.agents[1].chain = Some(1);
+        let marks = [
+            Status::Done,
+            Status::Queued,
+            Status::Running,
+            Status::Waiting,
+            Status::Failed,
+            Status::Stopped,
+        ];
+        for (a, s) in h.agents.iter_mut().zip(marks) {
+            a.status = s;
+        }
+        let short = &h.strip(true)[2];
+        assert_eq!(short, "#1v -> #2. #3* #4? #5x #6-");
+        assert!(
+            h.strip(true).iter().all(|s| s.is_ascii()),
+            "{:?}",
+            h.strip(true)
+        );
+    }
+
+    #[test]
+    fn the_strip_keeps_the_newest_agents() {
+        let h = hub_with(8);
+        let strip = &h.strip(false)[2];
+        assert!(strip.starts_with("+2 earlier #3◐"), "{strip}");
+    }
+
+    #[test]
+    fn pretend_hand_off_is_marked() {
+        let mut h = hub_with(1);
+        send(
+            &mut h,
+            AgentMsg::Done(
+                1,
+                Report {
+                    outcome: "ok".into(),
+                    text:
+                        "I've loaded the doc. Now I'll dispatch a background agent to implement it."
+                            .into(),
+                    ..Default::default()
+                },
+            ),
+        );
+        let out = h.take_output();
+        let line = out.last().unwrap();
+        assert!(
+            line.0
+                .starts_with("#1 says it started an agent, but none was started"),
+            "{line:?}"
+        );
+        assert_eq!(line.1, Tint::Yellow);
+    }
+
+    #[test]
+    fn honest_report_is_not_marked() {
+        let mut h = hub_with(1);
+        send(
+            &mut h,
+            AgentMsg::Done(
+                1,
+                Report {
+                    outcome: "ok".into(),
+                    text: "agent #5 wrote the guide; I didn't change any code".into(),
+                    ..Default::default()
+                },
+            ),
+        );
+        assert!(!texts(&h.take_output()).contains("says it started an agent"));
     }
 
     fn send(h: &mut Hub, m: AgentMsg) {

@@ -20,13 +20,15 @@ one after another when one needs the other's work; never start a member that can
 
 ### The strip is part of the status bar, not a second panel
 
-The panel above the input stays as it is (detail for agents at work). The strip replaces
-the `N agents working` item and shows every agent of this chat, not only active ones,
-with the newest kept when space runs out (`+3 earlier` at the left). It gets the lowest
-drop priority of the agent items but shrinks before it drops: full chip
-`#6 write ◐ 3 calls`, then `#6 write ◐`, then `#6◐`. When colors are off it uses ASCII
-marks (`v` done, `*` running, `?` waiting, `x` failed, `-` stopped, `.` queued) and `->`
-for chains, as `plot.rs` does for its palette.
+The panel above the input stays as it is (detail for agents at work, now with queued
+stages). The strip replaces the `N agents working` item and shows every agent of this
+chat, not only active ones; it shows the newest six (`+3 earlier` at the left), keeping
+a picked agent in view. It is never dropped. A status piece may now carry shorter forms
+(joined by `editor::SHORTER`); when the bar is too wide, hints (number 3 and up) go
+first, then a piece takes its next shorter form, then other pieces go. The strip's
+forms are `#6 write ◐ 3 calls`, then `#6 write ◐`, then `#6◐`. When colors are off it
+uses ASCII marks (`v` done, `*` running, `?` waiting, `x` failed, `-` stopped, `.`
+queued), `->` for chains and `|` between other agents.
 
 *Alternative:* a separate row under the panel. Rejected: it costs a line on every turn,
 and the status bar already has width-aware dropping.
@@ -48,8 +50,10 @@ behavior is the same either way.
 Each running agent gets an inbox (`mpsc::UnboundedSender<String>` in `AgentEnv`). The
 agent loop drains it before each model call and adds each message as a user turn marked
 `[message from the user while you work]`. A message never interrupts a call or a command.
-A message to a finished agent starts a new task on that agent's session, keeping its
-number, tier and model, so `/agent 6` shows both. A message to a stopped or failed agent
+A message to a queued stage is added to its instructions. A message to a finished
+agent starts a new task under the same number, tier and model, with its earlier task and
+report in its instructions (its full conversation stays in its spawned task, which has
+ended), so `/agent 6` shows both. A message to a stopped or failed agent
 says so and suggests sending the text as a new request.
 
 ### A chain is a list of stages run by the hub
@@ -111,5 +115,6 @@ it never hides the report.
   reason; the wording patterns are covered by tests with both kinds of report.
 - [↓ in the strip may surprise users browsing history] → the strip only takes ↓ when
   the input is empty and not browsing; the input hint says `↓ agents` when that applies.
-- [Messages arrive late on long commands] → the strip shows `#6 ✉ 1` until the agent
-  reads it.
+- [Messages arrive late on long commands] → the strip shows `✉1` on the chip until the
+  agent reads it. A message that comes as the model finishes is still read: the turn
+  goes on for one more call.

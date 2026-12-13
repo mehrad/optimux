@@ -21,7 +21,7 @@ use crate::agent::{self, Ctx, Outcome, Tally};
 use crate::config::Routing;
 use crate::llm::Message;
 use crate::providers::Cooldowns;
-use crate::router::{self, Tier};
+use crate::router::{self, TeamCall, Tier};
 use crate::store::{self, Store};
 use crate::team::{self, Part, Team};
 use crate::tools::{Event, LimitChoice, Ui};
@@ -244,18 +244,18 @@ async fn resolve_tier(
     prompt: &str,
     tally: &mut Tally,
     row: &mut TaskRow,
-) -> crate::Result<(Tier, bool, Team)> {
+) -> crate::Result<(Tier, bool, TeamCall)> {
     if wants_ultrathink(prompt) {
         // asked for: no Conductor call. A pinned chat stays pinned.
         if !session.pinned {
             session.tier = Some(Tier::Complex);
         }
-        return Ok((Tier::Complex, false, Team::Solo));
+        return Ok((Tier::Complex, false, TeamCall::solo()));
     }
     if session.pinned
         && let Some(t) = session.tier
     {
-        return Ok((t, false, Team::Solo));
+        return Ok((t, false, TeamCall::solo()));
     }
     let routing = &ctx.config.routing;
     let started = Instant::now();
@@ -298,12 +298,12 @@ async fn resolve_tier(
     }
     let chat = d.chat && d.note.is_empty() && !off;
     let team = if d.note.is_empty() && !off && !chat {
-        d.team
+        d.team.clone()
     } else {
-        Team::Solo
+        TeamCall::solo()
     };
     if off && let Some(t) = session.tier {
-        return Ok((t, false, Team::Solo)); // Conductor off: only escalation changes the tier
+        return Ok((t, false, TeamCall::solo())); // Conductor off: only escalation changes the tier
     }
     let mut tier = match (d.tier, session.tier) {
         (Tier::Complex, prev) => {
@@ -328,7 +328,7 @@ async fn resolve_tier(
         && !chat
         && !off
         && d.note.is_empty()
-        && team == Team::Solo
+        && team.team == Team::Solo
         && tier == d.tier
         && ctx.config.team("simple").is_empty()
         && ctx.config.team("complex").is_empty()
@@ -433,6 +433,12 @@ pub struct Begun {
     pub review: bool,
     /// The Conductor thinks a team would do it better (see [`team`]).
     pub team: Team,
+    /// The chain the Conductor named, for [`Team::Chain`].
+    pub chain: Option<String>,
+    /// The Conductor says the request only reads: it runs solo.
+    pub read_only_request: bool,
+    /// A stage of a chain that may only read (search, plan, review).
+    pub read_only: bool,
 }
 
 impl Begun {
@@ -451,6 +457,10 @@ impl Begun {
     }
     pub fn task_id(&self) -> &str {
         &self.task_id
+    }
+    /// Count its time from now (a chain's stage waited for the one before).
+    pub fn restart_clock(&mut self) {
+        self.started = Instant::now();
     }
     /// "simple", "complex", "override", or a named agent's label
     /// ("complex·claude").
@@ -526,6 +536,9 @@ pub fn begin_named_on(
         named: None,
         review: false,
         team: Team::Solo,
+        chain: None,
+        read_only_request: false,
+        read_only: false,
     };
     b.assign(name, model, tier);
     Ok(b)
@@ -564,6 +577,9 @@ pub fn begin_tier(
         named: None,
         review: false,
         team: Team::Solo,
+        chain: None,
+        read_only_request: false,
+        read_only: false,
     })
 }
 
@@ -682,6 +698,9 @@ pub async fn begin(
         named: None,
         review: false,
         team: Team::Solo,
+        chain: None,
+        read_only_request: false,
+        read_only: false,
     };
     let ctx = Ctx {
         provider: ctx.provider,
@@ -693,7 +712,7 @@ pub async fn begin(
         retry_delay: ctx.retry_delay,
     };
     let picked = match &session.model_override {
-        Some(m) => Ok((Seat::Override, m.clone(), false, Team::Solo)),
+        Some(m) => Ok((Seat::Override, m.clone(), false, TeamCall::solo())),
         None => {
             match resolve_tier(&ctx, store, ui, session, message, &mut b.tally, &mut b.row).await {
                 Ok((tier, chat, team)) => {
@@ -716,7 +735,9 @@ pub async fn begin(
             b.seat = seat;
             b.model = model;
             b.chat = chat;
-            b.team = team;
+            b.team = team.team;
+            b.chain = team.chain;
+            b.read_only_request = team.read_only;
             Ok(Some(b))
         }
         Err(e) => {
@@ -749,7 +770,7 @@ pub async fn finish(
         cooldowns: ctx.cooldowns,
         config: ctx.config,
         tools: crate::tools::ToolEnv {
-            read_only: ctx.tools.read_only || b.review,
+            read_only: ctx.tools.read_only || b.review || b.read_only,
             ..ctx.tools
         },
         project_key: ctx.project_key,
