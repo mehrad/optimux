@@ -360,6 +360,58 @@ pub fn spending(store: &Store, config: &Config, entries: &[Entry], top: usize) -
     })
 }
 
+/// Local midnight `days - 1` days before `now`: where a period of `days`
+/// days starts.
+fn period_start(days: u32, now: f64) -> f64 {
+    local_date(now)
+        .and_then(|d| d.checked_sub_signed(Duration::days(days as i64 - 1)))
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
+        .and_then(|d| Local.from_local_datetime(&d).earliest())
+        .map(|d| d.timestamp() as f64)
+        .unwrap_or(now - days as f64 * 86400.0)
+}
+
+/// Every request of a period with each of its model calls, for
+/// `omx report --browse`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Browse {
+    pub days: u32,
+    /// All of them, most expensive first.
+    pub requests: Vec<TaskSpend>,
+    /// Each request's calls, oldest first, by task id.
+    pub calls: BTreeMap<String, Vec<Entry>>,
+    /// By model, most expensive first.
+    pub models: Vec<ModelSpend>,
+    /// Calls not made for a request, by role: (calls, cost).
+    pub other: BTreeMap<String, (u64, f64)>,
+}
+
+/// [`Browse`] of the last `days` days, for one project or all.
+pub fn browse(
+    store: &Store,
+    config: &Config,
+    project: Option<&str>,
+    days: u32,
+    now: f64,
+) -> Result<Browse> {
+    let days = days.max(1);
+    let entries = usage::read_entries(store, project, period_start(days, now))?;
+    let s = spending(store, config, &entries, usize::MAX)?;
+    let mut calls: BTreeMap<String, Vec<Entry>> = BTreeMap::new();
+    for e in entries {
+        if let Some(id) = e.task_id.clone() {
+            calls.entry(id).or_default().push(e);
+        }
+    }
+    Ok(Browse {
+        days,
+        requests: s.top,
+        calls,
+        models: s.models,
+        other: s.other,
+    })
+}
+
 /// Everything `omx report` shows.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Report {
@@ -409,12 +461,7 @@ pub fn build_top(
     top: usize,
 ) -> Result<Report> {
     let days = days.max(1);
-    let since = local_date(now)
-        .and_then(|d| d.checked_sub_signed(Duration::days(days as i64 - 1)))
-        .and_then(|d| d.and_hms_opt(0, 0, 0))
-        .and_then(|d| Local.from_local_datetime(&d).earliest())
-        .map(|d| d.timestamp() as f64)
-        .unwrap_or(now - days as f64 * 86400.0);
+    let since = period_start(days, now);
     let entries = usage::read_entries(store, project, since)?;
     let mut by_model: BTreeMap<String, (u64, f64)> = BTreeMap::new();
     let mut unpriced: BTreeMap<String, u64> = BTreeMap::new();
@@ -661,5 +708,32 @@ mod tests {
         assert!((p.total() - strong.cost).abs() < 1e-9);
         assert!((p.cache_read - 0.5).abs() < 1e-9);
         assert!((p.output - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn browse_lists_every_request_with_its_calls_in_order() {
+        let s = Store::open_in_memory().unwrap();
+        let c = priced();
+        let now = store::now();
+        task(&s, "a", now, "complex", Some("complex"), None, "ok");
+        task(&s, "b", now, "simple", Some("simple"), None, "ok");
+        let add = |task: Option<&str>, ts: f64, model: &str| {
+            let mut e = entry(&c, ts, "complex", model);
+            e.task_id = task.map(str::to_string);
+            usage::insert(&s, &e).unwrap();
+        };
+        add(Some("a"), now - 2.0, "strong");
+        add(Some("a"), now - 1.0, "cheap");
+        add(Some("b"), now - 3.0, "cheap");
+        add(None, now, "cheap");
+        let b = browse(&s, &c, None, 30, now).unwrap();
+        // every request, not just the top ten; the costliest first
+        let ids: Vec<&str> = b.requests.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["a", "b"]);
+        let models: Vec<&str> = b.calls["a"].iter().map(|e| e.model.as_str()).collect();
+        assert_eq!(models, ["strong", "cheap"]);
+        assert_eq!(b.calls["b"].len(), 1);
+        assert_eq!(b.other["complex"].0, 1);
+        assert_eq!(b.models[0].model, "strong");
     }
 }

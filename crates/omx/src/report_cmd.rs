@@ -486,11 +486,16 @@ fn requests_section(r: &Report, width: usize, pal: &Palette) -> Vec<String> {
             "  Older omx versions didn't save what was asked; requests from now on show their text.",
         ));
     }
+    if !sp.top.is_empty() {
+        out.push(pal.dim(
+            "  Every request and each of its calls: omx report --browse (/report browse in the chat).",
+        ));
+    }
     out
 }
 
 /// "Dec 10 22:22", local time.
-fn when(ts: f64) -> String {
+pub(crate) fn when(ts: f64) -> String {
     use chrono::TimeZone;
     chrono::Local
         .timestamp_opt(ts as i64, 0)
@@ -500,7 +505,7 @@ fn when(ts: f64) -> String {
 }
 
 /// "8s", "3m 27s", "21m", "1h 05m".
-fn duration(ms: u64) -> String {
+pub(crate) fn duration(ms: u64) -> String {
     let s = ms / 1000;
     if s < 60 {
         format!("{s}s")
@@ -514,7 +519,7 @@ fn duration(ms: u64) -> String {
 }
 
 /// The last part of a project's path ("omx").
-fn project_name(key: &str) -> String {
+pub(crate) fn project_name(key: &str) -> String {
     if key.is_empty() || key == omx_core::usage::NO_PROJECT {
         return "no project".into();
     }

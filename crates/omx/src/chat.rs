@@ -159,7 +159,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         name: "/report",
-        args: "[project|bench|quality] [N]",
+        args: "[project|bench|quality|browse] [N]",
         what: "spending, the N most expensive requests, routing and benchmarks (30 days)",
     },
     Command {
@@ -1477,6 +1477,13 @@ pub async fn run(app: &mut App) -> Result<()> {
                 match record_rating(app, &hub, last_answer.as_deref(), arg) {
                     Ok(()) => println!("{}", style.dim("Feedback saved locally.")),
                     Err(e) => println!("{}", style.warn(&e.to_string())),
+                }
+                continue;
+            }
+            "/report" if arg.split_whitespace().any(|word| word == "browse") => {
+                let project = arg.split_whitespace().any(|word| word == "project");
+                if let Err(e) = crate::browse::run(app, project, 30) {
+                    println!("{}", style.warn(&format!("{e:#}")));
                 }
                 continue;
             }

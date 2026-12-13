@@ -5,6 +5,7 @@ mod agents;
 mod app;
 mod banner;
 mod bench_cmd;
+mod browse;
 mod chat;
 mod editor;
 mod github_cmd;
@@ -98,6 +99,9 @@ enum Cmd {
         /// How many of the most expensive requests to list.
         #[arg(long, default_value_t = omx_core::report::TOP_REQUESTS)]
         top: usize,
+        /// Browse every request full-screen: what was asked, its cost and each call.
+        #[arg(long, conflicts_with_all = ["json", "bench", "quality"])]
+        browse: bool,
     },
     /// GitHub sign-in: status, login, logout.
     #[command(subcommand)]
@@ -143,12 +147,19 @@ fn run() -> Result<()> {
             runtime()?.block_on(bench_cmd::run(&mut app, opts))
         }
         Some(Cmd::Report {
+            project,
+            days,
+            browse: true,
+            ..
+        }) => browse::run(&app, project, days),
+        Some(Cmd::Report {
             quality,
             project,
             days,
             bench,
             json,
             top,
+            browse: false,
         }) => report_cmd::run(
             &app,
             &report_cmd::Opts {
