@@ -2,7 +2,7 @@
 
 ### Requirement: The status bar shows every agent in order
 
-An interactive chat SHALL show one chip per background agent of the chat in the status bar, in start order, with its number, its role or stage, and its state. Agents of a chain SHALL be joined with `→`, other agents with `·`. When the terminal is narrow, chips SHALL shrink to number and mark before the strip is dropped.
+An interactive chat SHALL show one chip per background agent of the chat in the status bar, in start order, with its number, its role or stage, and its state. Agents of a chain SHALL be joined with `→`, other agents with `·`. The strip SHALL never be dropped: when the terminal is narrow, hints go first, then the chips shrink to number and mark.
 
 #### Scenario: A chain with one stage running
 
@@ -14,13 +14,13 @@ An interactive chat SHALL show one chip per background agent of the chat in the 
 
 - **WHEN** the terminal is 60 columns wide and three agents exist
 - **THEN** the chips shrink to `#6◐ #7? #8✓` and the routing and mode items stay visible
-- Checked by hand in a pseudo-terminal at 60 and 160 columns.
+- Test: `editor::tests::a_piece_takes_its_shorter_forms_before_others_go`; also checked in a pseudo-terminal at 60 and 160 columns.
 
 #### Scenario: Colors off
 
 - **WHEN** output is piped or colors are off
-- **THEN** the strip uses ASCII marks (`*` running, `?` waiting, `v` done, `x` failed, `-` stopped, `.` queued) and `->` between stages
-- Test: `agents::tests::strip_is_ascii_without_colors`
+- **THEN** the strip uses ASCII marks (`*` running, `?` waiting, `v` done, `x` failed, `-` stopped, `.` queued), `->` between stages and `|` between other agents
+- Test: `agents::tests::strip_is_ascii_without_colors`; also checked in a pseudo-terminal with `NO_COLOR=1`.
 
 ### Requirement: Agents are reachable from the keyboard
 
@@ -46,25 +46,29 @@ When the input is empty, history browsing is not in use, and the chat has at lea
 
 ### Requirement: The user can message an agent
 
-`@<n> <text>` and `/tell <n> <text>` SHALL deliver the text to agent n. A running agent SHALL receive it before its next model call, never during a call or a command. A finished agent SHALL continue on its own session as a new task under the same number. A stopped or failed agent SHALL refuse the message and suggest sending it as a new request. Unread messages SHALL show on the agent's chip.
+`@<n> <text>` and `/tell <n> <text>` SHALL deliver the text to agent n. A running agent SHALL receive it before its next model call, never during a call or a command, and a queued stage when it starts. Unread messages SHALL show on the agent's chip. A stopped or failed agent SHALL refuse the message and suggest sending it as a new request.
 
 #### Scenario: Message a running agent
 
 - **WHEN** the user types `@6 also update the tests` while #6 runs a command
-- **THEN** #6's chip shows `✉ 1`, and #6's next model call includes the message as a user turn
-- Test: `background::tests::inbox_is_read_before_the_next_call`
-
-#### Scenario: Message a finished agent
-
-- **WHEN** the user types `@6 now run the tests` after #6 reported
-- **THEN** #6 starts again on its session with the same tier and model, and `/agent 6` shows both tasks
-- Test: `agents::tests::message_continues_a_finished_agent`
+- **THEN** #6's chip shows `✉1` until it reads it, and #6's next model call includes the message (added to the last tool result, or as a user turn)
+- Test: `crates/omx-core/tests/background.rs::inbox_is_read_before_the_next_call` and `agents::tests::a_message_shows_on_the_chip_until_it_is_read`
 
 #### Scenario: Message a failed agent
 
 - **WHEN** the user types `@7 try again` and #7 failed
 - **THEN** omx says #7 failed and suggests sending the text as a new request
 - Test: `agents::tests::message_to_a_failed_agent_is_refused`
+
+### Requirement: A finished agent goes on with a message
+
+A message to a finished agent SHALL start it again as a new task under the same number, on the same tier and model, with its earlier task and report in its instructions.
+
+#### Scenario: Message a finished agent
+
+- **WHEN** the user types `@6 now run the tests` after #6 reported
+- **THEN** #6 starts again with the same tier and model and its earlier report in its instructions, and `/agent 6` shows both tasks
+- Test: `agents::tests::message_continues_a_finished_agent`
 
 ### Requirement: Reports don't pretend to start agents
 

@@ -24,19 +24,19 @@ A chain SHALL number all its stages when it starts, start each stage only after 
 
 ### Requirement: The Conductor may pick a chain
 
-The Conductor's routing answer MAY name a chain (built-in `search` or `review`, or a `[chains.<name>]` from the config) in the same call that picks the tier. An unknown or missing chain name SHALL fall back to a solo agent. A configured tier team SHALL run as the `review` chain unless its config says `team = "pair"`.
+The Conductor's routing answer MAY name a chain (built-in `search` or `review`, or a `[chains.<name>]` from the config) in the same call that picks the tier. An unknown or missing chain name SHALL fall back to a solo agent. A configured tier team SHALL run as the `review` chain unless `[settings]` says `team = "pair"`.
 
 #### Scenario: Unknown chain name
 
 - **WHEN** the Conductor answers `"team": "chain", "chain": "nope"`
 - **THEN** the request runs as one agent and no error is shown
-- Test: `router::tests::unknown_chain_falls_back_to_solo`
+- Test: `team::tests::unknown_chain_falls_back_to_solo` and `chat::tests::the_team_plan_follows_the_request_and_the_settings`
 
 #### Scenario: Configured team becomes a chain
 
-- **WHEN** `[agents]` gives the simple tier a team of `claude` and `qwen` and no `team = "pair"`
+- **WHEN** the simple tier has a team of the named agents `claude` and `qwen`, and `[settings]` has no `team = "pair"`
 - **THEN** a simple task starts `#n claude code → #n+1 qwen review`, with review queued
-- Test: `team::tests::configured_team_runs_as_review_chain`
+- Test: `team::tests::configured_team_runs_as_review_chain` and `chat::tests::the_team_plan_follows_the_request_and_the_settings`
 
 #### Scenario: A named chain from the config
 
@@ -46,12 +46,18 @@ The Conductor's routing answer MAY name a chain (built-in `search` or `review`, 
 
 ### Requirement: Teams only include models that can answer
 
-Before announcing a team, omx SHALL check each member's model against the provider cooldowns. A cooling member SHALL be replaced by the tier's next backup that is not cooling, or dropped with one line naming the model and the wait. A team left with one member SHALL run solo.
+Before announcing a team, omx SHALL check each member's model against the provider cooldowns. A cooling named agent SHALL move to its tier when the tier's model or one of its backups can answer, and be left out otherwise, with one line naming the model and the wait. A tier stage none of whose models can answer SHALL be left out. A team left with one member SHALL run solo.
 
 #### Scenario: The reviewer is resting
 
-- **WHEN** a pair's reviewer model `ollama/qwen3:4b-instruct` is in cooldown for 59s and the tier has no other backup
-- **THEN** omx prints `· qwen3:4b-instruct is resting (~59s), so the review is skipped`, runs the writer alone, and never announces the reviewer
+- **WHEN** a team's reviewer model `ollama/qwen3:4b-instruct` is in cooldown for 59s and no model of the tier can answer either
+- **THEN** omx prints `· qwen3:4b-instruct is resting (~59s), so the review stage is skipped.`, runs the writer alone, and never announces the reviewer
+- Test: `chat::tests::cooling_member_is_left_out_of_the_team`
+
+#### Scenario: The reviewer moves to its tier
+
+- **WHEN** the reviewer's model is in cooldown but the tier's model can answer
+- **THEN** omx prints `· qwen3:4b-instruct is resting (~59s), so the review stage runs on the simple tier.` and the chain keeps both stages
 - Test: `chat::tests::cooling_member_is_left_out_of_the_team`
 
 ### Requirement: Read-only requests run solo

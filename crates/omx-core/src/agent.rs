@@ -131,6 +131,7 @@ pub async fn run_turn(
         .filter(|s| !ctx.tools.read_only || s.name == tools::EXECUTE_BASH)
         .collect();
     for step in 1..=max_steps.max(1) {
+        deliver(ui, messages);
         tally.steps += 1;
         ui.event(Event::ModelStep {
             number: tally.steps,
@@ -220,6 +221,10 @@ pub async fn run_turn(
             }
             messages.push(Message::from_completion(model, &completion));
             ui.event(Event::Done);
+            // a message came while it answered: it isn't done yet
+            if step < max_steps && deliver(ui, messages) {
+                continue;
+            }
             return Ok(Outcome::Ok);
         }
 
@@ -254,6 +259,31 @@ pub async fn run_turn(
         }
     }
     Ok(Outcome::LoopLimit)
+}
+
+/// Put the user's messages from [`Ui::inbox`] in front of the model. After
+/// tool results they join the last result (a user turn between a tool
+/// result and the next call isn't accepted everywhere). True when any came.
+fn deliver(ui: &mut dyn Ui, messages: &mut Vec<Message>) -> bool {
+    let inbox = ui.inbox();
+    if inbox.is_empty() {
+        return false;
+    }
+    for text in inbox {
+        let note = format!(
+            "[A message from the user while you work: \"{}\". Take it into account from now on.]",
+            text.trim()
+        );
+        match messages.last_mut() {
+            Some(m) if m.role == crate::llm::Role::Tool => {
+                m.content.push_str("\n\n");
+                m.content.push_str(&note);
+            }
+            _ => messages.push(Message::user(note)),
+        }
+        ui.event(Event::MessageRead(text));
+    }
+    true
 }
 
 /// Record one call's usage (role, model, task) and add its cost to the tally.

@@ -158,7 +158,14 @@ async fn a_task_runs_in_the_background_asks_through_the_chat_and_reports() {
     let task_id = begun.task_id().to_string();
 
     let (tx, mut rx) = mpsc::unbounded_channel();
-    background::spawn(w.env.clone(), 1, session.clone(), begun, tx);
+    background::spawn(
+        w.env.clone(),
+        1,
+        session.clone(),
+        begun,
+        tx,
+        mpsc::unbounded_channel().1,
+    );
     let (events, asked, report) = run_until_done(&mut rx, |_| Reply::Answer(Answer::Approve)).await;
 
     assert_eq!(
@@ -215,7 +222,14 @@ async fn a_refusal_reaches_the_model_and_a_closed_chat_means_no() {
         .unwrap()
         .unwrap();
     let (tx, mut rx) = mpsc::unbounded_channel();
-    background::spawn(w.env.clone(), 2, session, begun, tx);
+    background::spawn(
+        w.env.clone(),
+        2,
+        session,
+        begun,
+        tx,
+        mpsc::unbounded_channel().1,
+    );
     let (_, _, report) = run_until_done(&mut rx, |_| {
         Reply::Answer(Answer::Reject("keep the build".into()))
     })
@@ -283,7 +297,14 @@ async fn conversation_is_marked_chat_and_profiles_limit_tools() {
     .unwrap()
     .unwrap();
     let (tx, mut rx) = mpsc::unbounded_channel();
-    background::spawn(w.env.clone(), 3, session, begun, tx);
+    background::spawn(
+        w.env.clone(),
+        3,
+        session,
+        begun,
+        tx,
+        mpsc::unbounded_channel().1,
+    );
     let (events, asked, _) = run_until_done(&mut rx, |_| Reply::Answer(Answer::Approve)).await;
     assert!(asked.is_empty());
     assert!(!w.env.project.root.join("a.txt").exists());
@@ -320,8 +341,22 @@ async fn two_agents_run_at_once_and_a_stopped_one_is_marked() {
         .unwrap()
         .unwrap();
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let h1 = background::spawn(w.env.clone(), 1, session.clone(), first, tx.clone());
-    background::spawn(w.env.clone(), 2, session, second, tx);
+    let h1 = background::spawn(
+        w.env.clone(),
+        1,
+        session.clone(),
+        first,
+        tx.clone(),
+        mpsc::unbounded_channel().1,
+    );
+    background::spawn(
+        w.env.clone(),
+        2,
+        session,
+        second,
+        tx,
+        mpsc::unbounded_channel().1,
+    );
 
     let mut waiting = None;
     let report = loop {
@@ -414,8 +449,22 @@ async fn a_pair_runs_two_named_agents_at_once_and_only_the_first_changes_things(
     let mut begs = begs.into_iter();
     let (tx1, mut rx1) = mpsc::unbounded_channel();
     let (tx2, mut rx2) = mpsc::unbounded_channel();
-    background::spawn(w.env.clone(), 1, session.clone(), begs.next().unwrap(), tx1);
-    background::spawn(w.env.clone(), 2, session.clone(), begs.next().unwrap(), tx2);
+    background::spawn(
+        w.env.clone(),
+        1,
+        session.clone(),
+        begs.next().unwrap(),
+        tx1,
+        mpsc::unbounded_channel().1,
+    );
+    background::spawn(
+        w.env.clone(),
+        2,
+        session.clone(),
+        begs.next().unwrap(),
+        tx2,
+        mpsc::unbounded_channel().1,
+    );
     let ((_, asked1, r1), (events2, asked2, r2)) = tokio::join!(
         run_until_done(&mut rx1, |_| Reply::Answer(Answer::Approve)),
         run_until_done(&mut rx2, |q| panic!("a reviewer asks nothing: {q:?}")),
@@ -468,4 +517,49 @@ async fn a_pair_runs_two_named_agents_at_once_and_only_the_first_changes_things(
         rows,
         [("claude".into(), CLAUDE.into()), ("gpt".into(), GPT.into())]
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn inbox_is_read_before_the_next_call() {
+    let w = world(|c| c.settings.autonomy = omx_core::config::Autonomy::Autonomous);
+    let mut store = Store::open(&w.env.db).unwrap();
+    let p = &w.provider;
+    p.tool_call(SIMPLE, "c1", "execute_bash", json!({"command": "ls"}));
+    p.text(SIMPLE, "Done, tests updated too.");
+    let session = Session::new("s1");
+    let c = ctx(&w.env);
+    let begun = tiers::begin_tier(
+        &c,
+        &mut store,
+        &session,
+        "fix the bug",
+        omx_core::router::Tier::Simple,
+    )
+    .unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (inbox, inbox_rx) = mpsc::unbounded_channel();
+    // sent while it works: it is read before the next model call
+    inbox.send("also update the tests".to_string()).unwrap();
+    background::spawn(w.env.clone(), 1, session, begun, tx, inbox_rx);
+    let (events, _, report) = run_until_done(&mut rx, |_| Reply::Answer(Answer::Approve)).await;
+    assert_eq!(report.outcome, "ok");
+    assert!(
+        events.contains(&Event::MessageRead("also update the tests".into())),
+        "{events:?}"
+    );
+    let first = &p.calls()[0];
+    let last = first.messages.last().unwrap();
+    assert!(
+        last.content
+            .contains("A message from the user while you work: \"also update the tests\""),
+        "{last:?}"
+    );
+    // read once: the next call has it only where it was put
+    let second = &p.calls()[1];
+    let count = second
+        .messages
+        .iter()
+        .filter(|m| m.content.contains("also update the tests"))
+        .count();
+    assert_eq!(count, 1);
 }

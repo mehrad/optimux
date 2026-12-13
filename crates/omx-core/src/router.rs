@@ -68,8 +68,26 @@ pub struct RouteDecision {
     /// (Its tier is Simple.)
     pub chat: bool,
     /// The Conductor thinks a team would do this task better (split into
-    /// parts, or a pair). Solo when it didn't answer or it is conversation.
+    /// parts, a pair or a chain). Solo when it didn't answer or it is
+    /// conversation.
+    pub team: TeamCall,
+}
+
+/// The team part of the Conductor's answer.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TeamCall {
     pub team: Team,
+    /// The chain it named, for [`Team::Chain`] ("search", "review", or one
+    /// from `[chains.<name>]`).
+    pub chain: Option<String>,
+    /// The request only reads (a question, a status check): no team.
+    pub read_only: bool,
+}
+
+impl TeamCall {
+    pub fn solo() -> Self {
+        Self::default()
+    }
 }
 
 /// The Conductor's system prompt, verbatim from Optimux (no skills, no plan mode).
@@ -91,9 +109,15 @@ pub const ROUTER_PROMPT: &str = concat!(
     "user asks for parallel or several agents.\n",
     "pair: one complex change that is risky (security, data, concurrency, the core of the app) where a second ",
     "agent reviewing it at the same time would catch mistakes, or the user asks for a pair or a reviewer.\n",
-    "Leave \"team\" out for everything else; most tasks need one agent.\n\n",
+    "chain: agents one after another, each starting from the last one's report. Add \"chain\": \"search\" when the ",
+    "answer first needs a search of the project (files, facts), or \"chain\": \"review\" when a change should be ",
+    "reviewed after it is made.\n",
+    "Leave \"team\" out for everything else; most tasks need one agent.\n",
+    "Add \"read_only\": true when the request only reads or asks (a question, a status check, show me): it never ",
+    "gets a team.\n\n",
     r#"Reply with only JSON: {"complexity": "chat"}, {"complexity": "simple"} or {"complexity": "complex"}, "#,
-    r#"with "team": "split" or "pair" added when it helps (e.g. {"complexity": "complex", "team": "split"})."#,
+    r#"with "team": "split", "pair" or "chain" added when it helps (e.g. {"complexity": "complex", "team": "split"}, "#,
+    r#"{"complexity": "simple", "team": "chain", "chain": "search"})."#,
 );
 
 pub fn conductor_messages(prompt: &str) -> Vec<Message> {
@@ -123,8 +147,9 @@ pub fn parse_route(content: &str) -> Option<(Tier, bool)> {
 }
 
 /// The tier, whether it is conversation, and the team it asked for
-/// (Solo for conversation, a missing or unknown "team").
-pub fn parse_decision(content: &str) -> Option<(Tier, bool, Team)> {
+/// (Solo for conversation, a missing or unknown "team", or a chain with
+/// no name).
+pub fn parse_decision(content: &str) -> Option<(Tier, bool, TeamCall)> {
     let mut clean = strip_markdown(content);
     if let (Some(start), Some(end)) = (clean.find('{'), clean.rfind('}'))
         && start < end
@@ -137,11 +162,29 @@ pub fn parse_decision(content: &str) -> Option<(Tier, bool, Team)> {
         Some("chat") => (Tier::Simple, true),
         _ => (Tier::Simple, false),
     };
-    let team = match data.get("team").and_then(|v| v.as_str()) {
+    let mut team = match data.get("team").and_then(|v| v.as_str()) {
         Some(t) if !chat => Team::parse(&t.trim().to_lowercase()).unwrap_or_default(),
         _ => Team::Solo,
     };
-    Some((tier, chat, team))
+    let chain = data
+        .get("chain")
+        .and_then(|v| v.as_str())
+        .map(|c| c.trim().to_lowercase())
+        .filter(|c| !c.is_empty());
+    let read_only = !chat && data.get("read_only").and_then(|v| v.as_bool()) == Some(true);
+    if team == Team::Chain && chain.is_none() {
+        team = Team::Solo;
+    }
+    let chain = if team == Team::Chain { chain } else { None };
+    Some((
+        tier,
+        chat,
+        TeamCall {
+            team,
+            chain,
+            read_only,
+        },
+    ))
 }
 
 fn bare_name(model: &str) -> String {
@@ -251,7 +294,7 @@ pub(crate) async fn route_model(
         ms: 0,
         note,
         chat: false,
-        team: Team::Solo,
+        team: TeamCall::solo(),
     };
     if model == CONDUCTOR_OFF {
         return Ok(skip(String::new()));
@@ -287,7 +330,7 @@ pub(crate) async fn route_model(
             let ((tier, chat, team), note) = match parse_decision(&c.text) {
                 Some(r) => (r, String::new()),
                 None => (
-                    (Tier::Simple, false, Team::Solo),
+                    (Tier::Simple, false, TeamCall::solo()),
                     "its answer wasn't the JSON it was asked for".to_string(),
                 ),
             };
@@ -308,7 +351,7 @@ pub(crate) async fn route_model(
             ms,
             note: failure_note(cooldowns, model, &e),
             chat: false,
-            team: Team::Solo,
+            team: TeamCall::solo(),
         },
     })
 }
@@ -406,12 +449,41 @@ mod tests {
             // conversation never starts a team
             (r#"{"complexity": "chat", "team": "split"}"#, Team::Solo),
         ] {
-            assert_eq!(parse_decision(content).unwrap().2, team, "{content}");
+            assert_eq!(parse_decision(content).unwrap().2.team, team, "{content}");
         }
         assert_eq!(
-            parse_decision(r#"{"complexity": "complex", "team": "pair"}"#),
+            parse_decision(r#"{"complexity": "complex", "team": "pair"}"#)
+                .map(|(t, c, call)| (t, c, call.team)),
             Some((Tier::Complex, false, Team::Pair))
         );
+    }
+
+    #[test]
+    fn the_conductor_may_name_a_chain_and_mark_read_only() {
+        let (_, _, call) =
+            parse_decision(r#"{"complexity": "simple", "team": "chain", "chain": "Search"}"#)
+                .unwrap();
+        assert_eq!(
+            call,
+            TeamCall {
+                team: Team::Chain,
+                chain: Some("search".into()),
+                read_only: false
+            }
+        );
+        // a chain with no name is no chain
+        let (_, _, call) = parse_decision(r#"{"complexity": "simple", "team": "chain"}"#).unwrap();
+        assert_eq!(call.team, Team::Solo);
+        // a name without the chain team is ignored
+        let (_, _, call) =
+            parse_decision(r#"{"complexity": "simple", "team": "split", "chain": "x"}"#).unwrap();
+        assert_eq!((call.team, call.chain), (Team::Split, None));
+        let (_, _, call) =
+            parse_decision(r#"{"complexity": "simple", "read_only": true}"#).unwrap();
+        assert!(call.read_only);
+        // conversation is never marked
+        let (_, _, call) = parse_decision(r#"{"complexity": "chat", "read_only": true}"#).unwrap();
+        assert!(!call.read_only);
     }
 
     #[tokio::test]
