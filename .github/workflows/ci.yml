@@ -17,6 +17,18 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  specs:
+    name: openspec validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      # Pinned to the version the specs were written with.
+      - run: npx -y @fission-ai/openspec@2.3.0 validate --all --strict --no-interactive
+
   test:
     name: cargo test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
