@@ -1,32 +1,30 @@
 schema: spec-driven
 
-# Project context (optional)
-# Add only constraints that should guide OpenSpec artifacts and workflows.
-# Include constraints an agent cannot infer by reading the code.
-# Keep general project documentation and discoverable codebase facts out.
-# Example:
-#   context: |
-#     Designs and tasks must cover Windows, macOS, and Linux
-#     Write all artifacts in Spanish
+context: |
+  omx is a terminal chat in Rust: crates/omx-core is the engine, crates/omx the CLI.
+  It runs on macOS and Linux. Terminal output must read well in a color TTY and
+  stay correct as plain ASCII when piped (see crates/omx/src/plot.rs Palette).
+  User-facing text is short, plain English.
+  Data lives in SQLite under ~/.omx (OMX_HOME overrides it). Migrations only move
+  forward; an omx older than the database refuses to open it.
+  Every model call is recorded with its cost. A call with no known price is shown
+  as unpriced, never as $0.
+  Releases are automatic: a [ FEAT ] commit bumps the minor version, [ FIX ],
+  [ PATCHSEC ] and [ PERF ] bump the patch, other types make no release. Pull
+  requests never change the version.
 
-# Per-artifact rules (optional)
-# Add custom rules for specific artifacts.
-# Example:
-#   rules:
-#     proposal:
-#       - Keep proposals under 500 words
-#       - Always state what is out of scope
-#     tasks:
-#       - Break tasks into chunks of max 2 hours
+rules:
+  proposal:
+    - Name the commit type ([ FEAT ], [ FIX ], ...) the change will ship under, since it decides the release.
+    - State what is out of scope.
+  specs:
+    - Each scenario names the test that covers it, or says that it is checked by hand in a pseudo-terminal.
+  tasks:
+    - The last task runs cargo fmt --all, cargo clippy --workspace --all-targets -- -D warnings and cargo test --workspace.
+    - A change to terminal output adds a pseudo-terminal check at narrow and wide widths, and a piped (ASCII) check.
 
-# Per-operation guidance (optional)
-# Add advisory guidance for how apply and archive work should be conducted.
-# This is separate from artifact rules above.
-# Example:
-#   operations:
-#     apply:
-#       guidance:
-#         - Keep test summaries concise
-#     archive:
-#       guidance:
-#         - Summarize the archive outcome before finishing
+operations:
+  archive:
+    guidance:
+      - Archive inside the feature's pull request, before it merges, so openspec/specs on main always matches the code.
+      - Replace the placeholder Purpose of any new spec with one sentence on what the capability is for.
